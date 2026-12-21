@@ -1,0 +1,7512 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::time::Instant;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    CreatePen, CreatePolygonRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GdiFlush, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextCharacterExtra, SetTextColor,
+    SetWindowRgn, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, FF_SWISS, FW_BOLD, FW_LIGHT, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT, WINDING,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, MoveWindow,
+    PostMessageW, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, UpdateLayeredWindow, GWLP_USERDATA,
+    GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT, HWND_BOTTOM, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVING,
+    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::audio::{AudioSpectrum, NUM_SPECTRUM_BARS};
+use crate::config::{
+    Config, DockShortcut, TodoItem, VisualizerMode, WidgetFont, WidgetStyle, WidgetsConfig,
+    MAX_NOTE_CHARS, MAX_TODO_ITEMS,
+};
+use crate::media::{progress_fraction, MediaCommand, MediaSnapshot};
+use crate::telemetry::{
+    decode_photo_wic, format_rate_compact, launch_shortcut, DecodedPhoto, GpuSampler,
+    NetworkSampler,
+};
+
+pub const WM_APP_WIDGET_SAVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 5;
+
+const WIDGET_CLASS_NAME: PCWSTR = w!("OxideWallWidgetWindow");
+const EDIT_NOTE_ID: usize = 1001;
+const EDIT_TODO_ID: usize = 1002;
+const EDIT_STANDALONE_NOTE_ID: usize = 1003;
+const EDIT_STANDALONE_TODO_ID: usize = 1004;
+const EN_CHANGE: u32 = 0x0300;
+const EN_KILLFOCUS: u32 = 0x0200;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_MULTILINE: u32 = 0x0004;
+const ES_WANTRETURN: u32 = 0x1000;
+const GRID_SIZE: i32 = 16;
+
+const MAX_VISIBLE_TODOS: usize = 5;
+const DRIVE_FIXED: u32 = 3;
+const MAX_DISPLAY_DRIVES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq)]
+struct DriveStat {
+    letter: char,
+    used_gb: f32,
+    total_gb: f32,
+    free_gb: f32,
+    pct: u32,
+}
+
+fn sample_fixed_drives() -> Vec<DriveStat> {
+    let mut out = Vec::new();
+    unsafe {
+        let mask = GetLogicalDrives();
+        for i in 0..26u32 {
+            if (mask & (1 << i)) == 0 {
+                continue;
+            }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let root_w = to_wide(&root);
+            if GetDriveTypeW(PCWSTR(root_w.as_ptr())) != DRIVE_FIXED {
+                continue;
+            }
+            let mut free_avail = 0u64;
+            let mut total_bytes = 0u64;
+            let mut total_free = 0u64;
+            if GetDiskFreeSpaceExW(
+                PCWSTR(root_w.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total_bytes),
+                Some(&mut total_free),
+            )
+            .is_ok()
+                && total_bytes > 0
+            {
+                let used = total_bytes.saturating_sub(total_free);
+                let total_gb = total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let free_gb = total_free as f64 / (1024.0 * 1024.0 * 1024.0);
+                let used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
+                let pct = ((used as f64 * 100.0) / total_bytes as f64)
+                    .round()
+                    .clamp(0.0, 100.0) as u32;
+                out.push(DriveStat {
+                    letter,
+                    used_gb: used_gb as f32,
+                    total_gb: total_gb as f32,
+                    free_gb: free_gb as f32,
+                    pct,
+                });
+                if out.len() >= MAX_DISPLAY_DRIVES {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_drive_size(used_gb: f32, total_gb: f32) -> String {
+    if total_gb >= 1000.0 {
+        format!("{:.1}/{:.1}T", used_gb / 1024.0, total_gb / 1024.0)
+    } else {
+        format!("{used_gb:.0}/{total_gb:.0}G")
+    }
+}
+
+fn format_gb_short(gb: f32) -> String {
+    if gb >= 1000.0 {
+        format!("{:.1}T", gb / 1024.0)
+    } else {
+        format!("{gb:.0}G")
+    }
+}
+
+fn format_ascii_bar(pct: u32, width: usize) -> String {
+    let filled = ((pct.min(100) as f32 / 100.0) * width as f32).round() as usize;
+    let mut s = String::with_capacity(width * 3 + 2);
+    s.push('[');
+    for i in 0..width {
+        if i < filled {
+            s.push('#');
+        } else {
+            s.push('.');
+        }
+    }
+    s.push(']');
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+impl Rgb {
+    const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+    const fn to_colorref(self) -> COLORREF {
+        COLORREF((self.r as u32) | ((self.g as u32) << 8) | ((self.b as u32) << 16))
+    }
+    fn mix(self, other: Rgb, t: f32) -> Rgb {
+        let t = t.clamp(0.0, 1.0);
+        Rgb {
+            r: (self.r as f32 + (other.r as f32 - self.r as f32) * t).round() as u8,
+            g: (self.g as f32 + (other.g as f32 - self.g as f32) * t).round() as u8,
+            b: (self.b as f32 + (other.b as f32 - self.b as f32) * t).round() as u8,
+        }
+    }
+    fn shift_hue_cool(self) -> Rgb {
+        Rgb {
+            r: (self.r as f32 * 0.65) as u8,
+            g: self.g.saturating_add(((255 - self.g) as f32 * 0.30) as u8),
+            b: self.b.saturating_add(((255 - self.b) as f32 * 0.45) as u8),
+        }
+    }
+    fn luminance(self) -> f32 {
+        0.299 * self.r as f32 + 0.587 * self.g as f32 + 0.114 * self.b as f32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Rgb,
+    bg2: Rgb,
+    surface: Rgb,
+    input: Rgb,
+    border: Rgb,
+    accent: Rgb,
+    accent2: Rgb,
+    accent3: Rgb,
+    done: Rgb,
+    track: Rgb,
+    text: Rgb,
+    text_sec: Rgb,
+    text_muted: Rgb,
+    frameless: bool,
+    scanlines: bool,
+    chamfer: bool,
+    brackets: bool,
+    segmented: bool,
+    gradient_bg: bool,
+    robik: bool,
+    neon: bool,
+    mond: bool,
+    retro: bool,
+    minimal: bool,
+    sakura: bool,
+    manga: bool,
+    mecha: bool,
+    ghibli: bool,
+    vapor: bool,
+}
+
+fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
+    let mut pal = match style {
+        WidgetStyle::Obsidian => Palette {
+            bg: Rgb::new(17, 19, 24),
+            bg2: Rgb::new(17, 19, 24),
+            surface: Rgb::new(27, 31, 39),
+            input: Rgb::new(22, 25, 32),
+            border: Rgb::new(48, 56, 70),
+            accent: Rgb::new(232, 106, 31),
+            accent2: Rgb::new(56, 189, 248),
+            accent3: Rgb::new(245, 158, 11),
+            done: Rgb::new(74, 222, 128),
+            track: Rgb::new(52, 60, 76),
+            text: Rgb::new(236, 239, 244),
+            text_sec: Rgb::new(154, 164, 178),
+            text_muted: Rgb::new(108, 118, 134),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Mond => Palette {
+            bg: Rgb::new(14, 16, 22),
+            bg2: Rgb::new(14, 16, 22),
+            surface: Rgb::new(28, 32, 42),
+            input: Rgb::new(20, 23, 30),
+            border: Rgb::new(210, 218, 230),
+            accent: Rgb::new(248, 250, 252),
+            accent2: Rgb::new(203, 213, 225),
+            accent3: Rgb::new(148, 163, 184),
+            done: Rgb::new(134, 239, 172),
+            track: Rgb::new(255, 255, 255),
+            text: Rgb::new(250, 252, 255),
+            text_sec: Rgb::new(220, 226, 236),
+            text_muted: Rgb::new(168, 178, 194),
+            frameless: true,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: true,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Robik => Palette {
+            bg: Rgb::new(22, 17, 26),
+            bg2: Rgb::new(16, 13, 20),
+            surface: Rgb::new(36, 26, 38),
+            input: Rgb::new(28, 20, 30),
+            border: Rgb::new(92, 56, 52),
+            accent: Rgb::new(255, 107, 43),
+            accent2: Rgb::new(255, 168, 52),
+            accent3: Rgb::new(255, 62, 108),
+            done: Rgb::new(110, 231, 183),
+            track: Rgb::new(64, 46, 54),
+            text: Rgb::new(255, 246, 238),
+            text_sec: Rgb::new(226, 196, 180),
+            text_muted: Rgb::new(158, 126, 118),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: true,
+            robik: true,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Minimal => Palette {
+            bg: Rgb::new(14, 16, 22),
+            bg2: Rgb::new(14, 16, 22),
+            surface: Rgb::new(26, 30, 40),
+            input: Rgb::new(20, 23, 30),
+            border: Rgb::new(200, 208, 220),
+            accent: Rgb::new(196, 181, 253),
+            accent2: Rgb::new(147, 197, 253),
+            accent3: Rgb::new(248, 250, 252),
+            done: Rgb::new(134, 239, 172),
+            track: Rgb::new(220, 228, 240),
+            text: Rgb::new(250, 251, 254),
+            text_sec: Rgb::new(212, 220, 234),
+            text_muted: Rgb::new(156, 166, 182),
+            frameless: true,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: true,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Cyber => Palette {
+            bg: Rgb::new(7, 12, 20),
+            bg2: Rgb::new(7, 12, 20),
+            surface: Rgb::new(15, 24, 38),
+            input: Rgb::new(11, 17, 28),
+            border: Rgb::new(0, 178, 210),
+            accent: Rgb::new(0, 229, 255),
+            accent2: Rgb::new(255, 42, 133),
+            accent3: Rgb::new(124, 58, 237),
+            done: Rgb::new(0, 245, 160),
+            track: Rgb::new(22, 40, 58),
+            text: Rgb::new(228, 248, 255),
+            text_sec: Rgb::new(122, 208, 232),
+            text_muted: Rgb::new(72, 124, 150),
+            frameless: false,
+            scanlines: true,
+            chamfer: true,
+            brackets: true,
+            segmented: true,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Retro => Palette {
+            bg: Rgb::new(18, 13, 9),
+            bg2: Rgb::new(18, 13, 9),
+            surface: Rgb::new(32, 22, 14),
+            input: Rgb::new(24, 17, 11),
+            border: Rgb::new(166, 98, 22),
+            accent: Rgb::new(255, 176, 0),
+            accent2: Rgb::new(255, 112, 42),
+            accent3: Rgb::new(255, 214, 122),
+            done: Rgb::new(152, 235, 92),
+            track: Rgb::new(62, 40, 20),
+            text: Rgb::new(255, 216, 128),
+            text_sec: Rgb::new(224, 152, 56),
+            text_muted: Rgb::new(148, 100, 44),
+            frameless: false,
+            scanlines: true,
+            chamfer: false,
+            brackets: false,
+            segmented: true,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: true,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Neon => Palette {
+            bg: Rgb::new(19, 11, 38),
+            bg2: Rgb::new(10, 22, 42),
+            surface: Rgb::new(28, 20, 56),
+            input: Rgb::new(16, 14, 34),
+            border: Rgb::new(139, 92, 246),
+            accent: Rgb::new(168, 85, 247),
+            accent2: Rgb::new(34, 211, 238),
+            accent3: Rgb::new(244, 114, 182),
+            done: Rgb::new(52, 211, 153),
+            track: Rgb::new(42, 34, 72),
+            text: Rgb::new(244, 240, 255),
+            text_sec: Rgb::new(188, 178, 226),
+            text_muted: Rgb::new(124, 114, 168),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: true,
+            robik: false,
+            neon: true,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Sakura => Palette {
+            bg: Rgb::new(44, 24, 38),
+            bg2: Rgb::new(26, 15, 26),
+            surface: Rgb::new(62, 34, 52),
+            input: Rgb::new(38, 20, 33),
+            border: Rgb::new(244, 162, 184),
+            accent: Rgb::new(255, 148, 180),
+            accent2: Rgb::new(255, 210, 222),
+            accent3: Rgb::new(225, 76, 118),
+            done: Rgb::new(134, 239, 172),
+            track: Rgb::new(82, 46, 68),
+            text: Rgb::new(255, 245, 248),
+            text_sec: Rgb::new(240, 198, 212),
+            text_muted: Rgb::new(186, 134, 154),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: true,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: true,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Manga => Palette {
+            // Iconic light paper comic panel with thick jet-black ink & crimson accent!
+            bg: Rgb::new(250, 246, 238),
+            bg2: Rgb::new(242, 236, 224),
+            surface: Rgb::new(236, 230, 216),
+            input: Rgb::new(255, 253, 248),
+            border: Rgb::new(18, 18, 22),
+            accent: Rgb::new(220, 38, 54),
+            accent2: Rgb::new(24, 24, 30),
+            accent3: Rgb::new(245, 158, 11),
+            done: Rgb::new(22, 163, 74),
+            track: Rgb::new(208, 200, 186),
+            text: Rgb::new(16, 16, 20),
+            text_sec: Rgb::new(62, 60, 68),
+            text_muted: Rgb::new(112, 108, 116),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: true,
+            mecha: false,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Mecha => Palette {
+            // Evangelion / Gundam tactical cockpit: gunmetal + warning orange + acid-lime
+            bg: Rgb::new(16, 18, 22),
+            bg2: Rgb::new(11, 13, 16),
+            surface: Rgb::new(28, 32, 38),
+            input: Rgb::new(20, 23, 28),
+            border: Rgb::new(255, 118, 20),
+            accent: Rgb::new(255, 118, 20),
+            accent2: Rgb::new(163, 230, 53),
+            accent3: Rgb::new(250, 204, 21),
+            done: Rgb::new(163, 230, 53),
+            track: Rgb::new(42, 46, 54),
+            text: Rgb::new(244, 246, 240),
+            text_sec: Rgb::new(194, 202, 188),
+            text_muted: Rgb::new(124, 132, 120),
+            frameless: false,
+            scanlines: false,
+            chamfer: true,
+            brackets: false,
+            segmented: true,
+            gradient_bg: false,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: true,
+            ghibli: false,
+            vapor: false,
+        },
+        WidgetStyle::Ghibli => Palette {
+            // Cozy forest-teal storybook with warm cream ink, honey-gold & leaf-sage
+            bg: Rgb::new(24, 42, 36),
+            bg2: Rgb::new(16, 30, 27),
+            surface: Rgb::new(36, 58, 49),
+            input: Rgb::new(22, 38, 32),
+            border: Rgb::new(212, 178, 108),
+            accent: Rgb::new(238, 190, 96),
+            accent2: Rgb::new(134, 199, 156),
+            accent3: Rgb::new(244, 162, 130),
+            done: Rgb::new(134, 218, 156),
+            track: Rgb::new(50, 74, 62),
+            text: Rgb::new(251, 242, 223),
+            text_sec: Rgb::new(214, 212, 186),
+            text_muted: Rgb::new(152, 162, 140),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: true,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: true,
+            vapor: false,
+        },
+        WidgetStyle::Vapor => Palette {
+            // 80s City-Pop / Vaporwave anime twilight
+            bg: Rgb::new(30, 14, 58),
+            bg2: Rgb::new(72, 18, 78),
+            surface: Rgb::new(48, 22, 76),
+            input: Rgb::new(26, 12, 48),
+            border: Rgb::new(255, 110, 199),
+            accent: Rgb::new(255, 110, 199),
+            accent2: Rgb::new(1, 205, 254),
+            accent3: Rgb::new(255, 214, 102),
+            done: Rgb::new(5, 255, 161),
+            track: Rgb::new(68, 34, 96),
+            text: Rgb::new(255, 248, 255),
+            text_sec: Rgb::new(220, 204, 248),
+            text_muted: Rgb::new(160, 134, 204),
+            frameless: false,
+            scanlines: false,
+            chamfer: false,
+            brackets: false,
+            segmented: false,
+            gradient_bg: true,
+            robik: false,
+            neon: false,
+            mond: false,
+            retro: false,
+            minimal: false,
+            sakura: false,
+            manga: false,
+            mecha: false,
+            ghibli: false,
+            vapor: true,
+        },
+    };
+
+    if let Some([r, g, b]) = custom_accent {
+        let a = Rgb::new(r, g, b);
+        pal.accent = a;
+        if pal.robik {
+            // Keep Robik background neutral obsidian so any custom accent looks crisp.
+            pal.bg = Rgb::new(19, 19, 24);
+            pal.bg2 = Rgb::new(13, 14, 18);
+            pal.surface = Rgb::new(28, 30, 38);
+            pal.input = Rgb::new(22, 24, 30);
+            pal.track = Rgb::new(46, 50, 62);
+            pal.text = Rgb::new(244, 246, 250);
+            pal.text_sec = Rgb::new(180, 188, 202);
+            pal.text_muted = Rgb::new(118, 126, 142);
+            pal.border = a.mix(Rgb::new(58, 62, 76), 0.55);
+            pal.accent2 = a.shift_hue_cool();
+            pal.accent3 = a.mix(Rgb::new(255, 255, 255), 0.18);
+        } else if pal.neon {
+            pal.accent2 = a.shift_hue_cool();
+            pal.border = a;
+        } else if pal.cyber_like() {
+            pal.border = a;
+        }
+    }
+    pal
+}
+
+impl Palette {
+    fn cyber_like(self) -> bool {
+        self.chamfer || self.retro
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidgetKind {
+    Clock,
+    SysMon,
+    Media,
+    Desk,
+    Visualizer,
+    Note,
+    Todo,
+    Pomodoro,
+    Network,
+    Gpu,
+    Dock,
+    Photo,
+}
+
+impl WidgetKind {
+    fn idx(self) -> usize {
+        match self {
+            WidgetKind::Clock => 0,
+            WidgetKind::SysMon => 1,
+            WidgetKind::Media => 2,
+            WidgetKind::Desk => 3,
+            WidgetKind::Visualizer => 4,
+            WidgetKind::Note => 5,
+            WidgetKind::Todo => 6,
+            WidgetKind::Pomodoro => 7,
+            WidgetKind::Network => 8,
+            WidgetKind::Gpu => 9,
+            WidgetKind::Dock => 10,
+            WidgetKind::Photo => 11,
+        }
+    }
+    fn is_layered_dib(self) -> bool {
+        matches!(
+            self,
+            WidgetKind::Clock
+                | WidgetKind::SysMon
+                | WidgetKind::Media
+                | WidgetKind::Visualizer
+                | WidgetKind::Pomodoro
+                | WidgetKind::Network
+                | WidgetKind::Gpu
+                | WidgetKind::Dock
+                | WidgetKind::Photo
+        )
+    }
+}
+
+pub fn preview_size_for(slot: usize, style: WidgetStyle, vis_mode: VisualizerMode) -> (i32, i32) {
+    let kind = match slot {
+        0 => WidgetKind::Clock,
+        1 => WidgetKind::SysMon,
+        2 => WidgetKind::Media,
+        3 => WidgetKind::Visualizer,
+        4 => WidgetKind::Desk,
+        5 => WidgetKind::Note,
+        6 => WidgetKind::Todo,
+        7 => WidgetKind::Pomodoro,
+        8 => WidgetKind::Network,
+        9 => WidgetKind::Gpu,
+        10 => WidgetKind::Dock,
+        _ => WidgetKind::Photo,
+    };
+    base_size_for(kind, style, vis_mode)
+}
+
+fn base_size_for_drives(
+    kind: WidgetKind,
+    style: WidgetStyle,
+    vis_mode: VisualizerMode,
+    drive_count: usize,
+) -> (i32, i32) {
+    match kind {
+        WidgetKind::Visualizer => match vis_mode {
+            VisualizerMode::Bars => (320, 106),
+            VisualizerMode::Ring => (192, 192),
+        },
+        WidgetKind::SysMon => {
+            let n = drive_count.min(MAX_DISPLAY_DRIVES) as i32;
+            match style {
+                WidgetStyle::Obsidian => (276, 128 + if n > 0 { 16 + n * 27 } else { 0 }),
+                WidgetStyle::Mond => {
+                    let rows = if n > 0 { (n + 1) / 2 } else { 0 };
+                    (288, 102 + if rows > 0 { 18 + rows * 24 } else { 0 })
+                }
+                WidgetStyle::Robik => (if n >= 3 { 320 } else { 296 }, 152),
+                WidgetStyle::Minimal => (284, 42 + (2 + n) * 26),
+                WidgetStyle::Cyber => (288, 42 + (2 + n) * 28),
+                WidgetStyle::Retro => (292, 54 + (2 + n) * 22),
+                WidgetStyle::Neon => (304, 150),
+                WidgetStyle::Sakura => (292, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
+                WidgetStyle::Manga => (298, 48 + (2 + n) * 29),
+                WidgetStyle::Mecha => (302, 48 + (2 + n) * 28),
+                WidgetStyle::Ghibli => (292, 126 + if n > 0 { 16 + n * 24 } else { 0 }),
+                WidgetStyle::Vapor => (302, 52 + (2 + n) * 28),
+            }
+        }
+        _ => base_size(kind, style),
+    }
+}
+
+fn base_size_for_state(
+    kind: WidgetKind,
+    style: WidgetStyle,
+    vis_mode: VisualizerMode,
+    drive_count: usize,
+    dock_count: usize,
+) -> (i32, i32) {
+    if kind == WidgetKind::Dock {
+        let n = dock_count.max(1) as i32;
+        if dock_count == 0 {
+            return (296, 68);
+        }
+        return (28 + n * 68 + (n - 1) * 6, 72);
+    }
+    base_size_for_drives(kind, style, vis_mode, drive_count)
+}
+
+fn base_size_for(kind: WidgetKind, style: WidgetStyle, vis_mode: VisualizerMode) -> (i32, i32) {
+    base_size_for_drives(kind, style, vis_mode, 2)
+}
+
+fn base_size(kind: WidgetKind, style: WidgetStyle) -> (i32, i32) {
+    match kind {
+        WidgetKind::Clock => match style {
+            WidgetStyle::Mond => (320, 128),
+            WidgetStyle::Robik => (296, 122),
+            WidgetStyle::Minimal => (296, 96),
+            WidgetStyle::Cyber => (280, 114),
+            WidgetStyle::Retro => (282, 116),
+            WidgetStyle::Neon => (286, 126),
+            WidgetStyle::Obsidian => (256, 104),
+            WidgetStyle::Sakura => (292, 120),
+            WidgetStyle::Manga => (304, 126),
+            WidgetStyle::Mecha => (296, 118),
+            WidgetStyle::Ghibli => (290, 122),
+            WidgetStyle::Vapor => (298, 124),
+        },
+        WidgetKind::SysMon => base_size_for_drives(kind, style, VisualizerMode::Bars, 2),
+        WidgetKind::Media => match style {
+            WidgetStyle::Mond => (328, 116),
+            WidgetStyle::Robik => (332, 120),
+            WidgetStyle::Minimal => (316, 96),
+            WidgetStyle::Cyber => (348, 118),
+            WidgetStyle::Retro => (320, 122),
+            WidgetStyle::Neon => (328, 118),
+            WidgetStyle::Obsidian => (304, 108),
+            WidgetStyle::Sakura => (336, 120),
+            WidgetStyle::Manga => (338, 124),
+            WidgetStyle::Mecha => (340, 120),
+            WidgetStyle::Ghibli => (332, 120),
+            WidgetStyle::Vapor => (338, 122),
+        },
+        WidgetKind::Visualizer => (320, 106),
+        WidgetKind::Desk => (300, 264),
+        WidgetKind::Note => (276, 196),
+        WidgetKind::Todo => (284, 240),
+        WidgetKind::Pomodoro => match style {
+            WidgetStyle::Mond => (268, 178),
+            WidgetStyle::Minimal => (264, 158),
+            WidgetStyle::Robik => (280, 172),
+            WidgetStyle::Cyber => (280, 182),
+            WidgetStyle::Retro => (276, 182),
+            WidgetStyle::Neon => (280, 184),
+            WidgetStyle::Obsidian => (264, 192),
+            WidgetStyle::Sakura => (284, 184),
+            WidgetStyle::Manga => (288, 188),
+            WidgetStyle::Mecha => (292, 186),
+            WidgetStyle::Ghibli => (282, 186),
+            WidgetStyle::Vapor => (288, 188),
+        },
+        WidgetKind::Network => (284, 118),
+        WidgetKind::Gpu => (292, 128),
+        WidgetKind::Dock => (316, 72),
+        WidgetKind::Photo => (228, 286),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RectHit {
+    rect: RECT,
+    action: DeskAction,
+}
+
+#[derive(Clone, Copy)]
+enum DeskAction {
+    SwitchTab(u8),
+    ToggleTodo(usize),
+    DeleteTodo(usize),
+    AddTodo,
+    PomodoroStartPause,
+    PomodoroReset,
+    PomodoroMode(bool),
+}
+
+#[derive(Clone, Copy)]
+struct MediaHit {
+    rect: RECT,
+    cmd: MediaCommand,
+}
+
+struct PomodoroState {
+    running: bool,
+    is_break: bool,
+    remaining_secs: u32,
+    last_tick: Option<Instant>,
+    done_banner: Option<&'static str>,
+}
+
+struct CpuPrev {
+    idle: u64,
+    total: u64,
+}
+
+struct Fonts {
+    hero: HFONT,
+    num_xl: HFONT,
+    time_lg: HFONT,
+    time_lg_light: HFONT,
+    time_md: HFONT,
+    num_sm: HFONT,
+    title: HFONT,
+    body: HFONT,
+    small: HFONT,
+    badge: HFONT,
+}
+
+struct FontSlot {
+    key: (WidgetStyle, Option<WidgetFont>, u32), // (style, font_override, rounded_eff_scale_pct)
+    fonts: Fonts,
+}
+
+#[derive(Clone)]
+struct DockHit {
+    rect: RECT,
+    path: std::path::PathBuf,
+}
+
+struct PhotoCache {
+    path: std::path::PathBuf,
+    max_w: u32,
+    max_h: u32,
+    photo: Option<DecodedPhoto>,
+}
+
+struct WidgetShared {
+    control_hwnd: HWND,
+    dpi_scale: f32,
+    cfg: WidgetsConfig,
+    dirty_config: bool,
+    desk_brush: HBRUSH,
+    applied_desk_style: WidgetStyle,
+    applied_desk_font: Option<WidgetFont>,
+    applied_note_style: WidgetStyle,
+    applied_note_font: Option<WidgetFont>,
+    applied_todo_style: WidgetStyle,
+    applied_todo_font: Option<WidgetFont>,
+    font_slots: [Option<FontSlot>; 12],
+    cpu_prev: Option<CpuPrev>,
+    cpu_pct: u32,
+    ram_pct: u32,
+    ram_used_gb: f32,
+    ram_total_gb: f32,
+    drives: Vec<DriveStat>,
+    drive_tick_counter: u32,
+    net: NetworkSampler,
+    gpu: GpuSampler,
+    photo_cache: Option<PhotoCache>,
+    media: MediaSnapshot,
+    media_hits: Vec<MediaHit>,
+    on_media_cmd: Box<dyn Fn(MediaCommand)>,
+    spectrum: AudioSpectrum,
+    pomo: PomodoroState,
+    clock_hwnd: HWND,
+    sysmon_hwnd: HWND,
+    media_hwnd: HWND,
+    visualizer_hwnd: HWND,
+    desk_hwnd: HWND,
+    note_hwnd: HWND,
+    todo_hwnd: HWND,
+    pomo_hwnd: HWND,
+    network_hwnd: HWND,
+    gpu_hwnd: HWND,
+    dock_hwnd: HWND,
+    photo_hwnd: HWND,
+    note_edit: HWND,
+    todo_edit: HWND,
+    standalone_note_edit: HWND,
+    standalone_todo_edit: HWND,
+    note_brush: HBRUSH,
+    todo_brush: HBRUSH,
+    desk_hits: Vec<RectHit>,
+    todo_hits: Vec<RectHit>,
+    pomo_hits: Vec<RectHit>,
+    dock_hits: Vec<DockHit>,
+    syncing_note_text: bool,
+    scratch_dc: HDC,
+}
+
+struct WindowCtx {
+    kind: WidgetKind,
+    shared: *mut WidgetShared,
+}
+
+pub struct WidgetManager {
+    shared: Box<WidgetShared>,
+    ctxs: Vec<Box<WindowCtx>>,
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn filetime_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn sc(px: i32, scale: f32) -> i32 {
+    ((px as f32) * scale).round() as i32
+}
+
+fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn mk_rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+fn font_face_for(style: WidgetStyle) -> &'static str {
+    match style {
+        WidgetStyle::Obsidian => "Segoe UI",
+        WidgetStyle::Mond => "Bahnschrift",
+        WidgetStyle::Robik => "Trebuchet MS",
+        WidgetStyle::Minimal => "Segoe UI Light",
+        WidgetStyle::Cyber => "Impact",
+        WidgetStyle::Retro => "Consolas",
+        WidgetStyle::Neon => "Candara",
+        WidgetStyle::Sakura => "Georgia",
+        WidgetStyle::Manga => "Segoe Print",
+        WidgetStyle::Mecha => "OCR A Extended",
+        WidgetStyle::Ghibli => "Palatino Linotype",
+        WidgetStyle::Vapor => "Century Gothic",
+    }
+}
+
+fn weekday_jp(day_name: &str) -> &'static str {
+    match day_name {
+        "SUNDAY" => "日",
+        "MONDAY" => "月",
+        "TUESDAY" => "火",
+        "WEDNESDAY" => "水",
+        "THURSDAY" => "木",
+        "FRIDAY" => "金",
+        _ => "土",
+    }
+}
+
+unsafe fn create_ui_font(face: &str, height_px: i32, weight: i32, aa_only: bool) -> HFONT {
+    let wide = to_wide(face);
+    let qual = if aa_only {
+        ANTIALIASED_QUALITY.0
+    } else {
+        CLEARTYPE_QUALITY.0
+    };
+    CreateFontW(
+        -height_px.max(8),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        qual as u32,
+        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+        PCWSTR(wide.as_ptr()),
+    )
+}
+
+unsafe fn build_fonts(
+    style: WidgetStyle,
+    font_override: Option<WidgetFont>,
+    scale: f32,
+    aa_only: bool,
+) -> Fonts {
+    let ov_face = font_override.map(WidgetFont::face_name);
+    let face = ov_face.unwrap_or_else(|| font_face_for(style));
+    let body_face = ov_face.unwrap_or(match style {
+        WidgetStyle::Retro | WidgetStyle::Cyber | WidgetStyle::Mecha => "Consolas",
+        WidgetStyle::Minimal => "Corbel",
+        WidgetStyle::Robik => "Trebuchet MS",
+        WidgetStyle::Neon => "Candara",
+        WidgetStyle::Mond => "Bahnschrift",
+        WidgetStyle::Sakura | WidgetStyle::Manga => "Yu Gothic UI",
+        WidgetStyle::Ghibli => "Palatino Linotype",
+        WidgetStyle::Vapor => "Century Gothic",
+        WidgetStyle::Obsidian => "Segoe UI",
+    });
+    let time_face = ov_face.unwrap_or(face);
+    let badge_face = ov_face.unwrap_or(match style {
+        WidgetStyle::Cyber | WidgetStyle::Retro | WidgetStyle::Mecha => "Consolas",
+        WidgetStyle::Minimal => "Corbel",
+        WidgetStyle::Robik => "Trebuchet MS",
+        WidgetStyle::Neon => "Candara",
+        WidgetStyle::Mond => "Bahnschrift",
+        WidgetStyle::Sakura | WidgetStyle::Manga => "Yu Gothic UI",
+        WidgetStyle::Ghibli => "Palatino Linotype",
+        WidgetStyle::Vapor => "Century Gothic",
+        WidgetStyle::Obsidian => "Segoe UI",
+    });
+    let display_weight = match (style, font_override) {
+        (WidgetStyle::Cyber | WidgetStyle::Mecha, None) => FW_NORMAL.0 as i32,
+        (WidgetStyle::Minimal, None) => FW_LIGHT.0 as i32,
+        (WidgetStyle::Mond, None) => FW_SEMIBOLD.0 as i32,
+        _ => FW_BOLD.0 as i32,
+    };
+    let time_weight = match (style, font_override) {
+        (WidgetStyle::Cyber | WidgetStyle::Mecha, None) => FW_NORMAL.0 as i32,
+        (WidgetStyle::Minimal, None) => FW_LIGHT.0 as i32,
+        (WidgetStyle::Mond, None) => FW_SEMIBOLD.0 as i32,
+        _ => FW_BOLD.0 as i32,
+    };
+    let xl_px = if style == WidgetStyle::Cyber && font_override.is_none() {
+        48
+    } else if style == WidgetStyle::Minimal && font_override.is_none() {
+        50
+    } else {
+        44
+    };
+    Fonts {
+        hero: create_ui_font(face, sc(32, scale), display_weight, aa_only),
+        num_xl: create_ui_font(time_face, sc(xl_px, scale), time_weight, aa_only),
+        time_lg: create_ui_font(time_face, sc(38, scale), time_weight, aa_only),
+        time_lg_light: create_ui_font(time_face, sc(38, scale), FW_LIGHT.0 as i32, aa_only),
+        time_md: create_ui_font(time_face, sc(26, scale), display_weight, aa_only),
+        num_sm: create_ui_font(body_face, sc(19, scale), FW_BOLD.0 as i32, aa_only),
+        title: create_ui_font(body_face, sc(15, scale), FW_SEMIBOLD.0 as i32, aa_only),
+        body: create_ui_font(body_face, sc(13, scale), FW_NORMAL.0 as i32, aa_only),
+        small: create_ui_font(body_face, sc(12, scale), FW_NORMAL.0 as i32, aa_only),
+        badge: create_ui_font(badge_face, sc(10, scale), FW_SEMIBOLD.0 as i32, aa_only),
+    }
+}
+
+unsafe fn delete_fonts(f: &Fonts) {
+    let _ = DeleteObject(HGDIOBJ(f.hero.0));
+    let _ = DeleteObject(HGDIOBJ(f.num_xl.0));
+    let _ = DeleteObject(HGDIOBJ(f.time_lg.0));
+    let _ = DeleteObject(HGDIOBJ(f.time_lg_light.0));
+    let _ = DeleteObject(HGDIOBJ(f.time_md.0));
+    let _ = DeleteObject(HGDIOBJ(f.num_sm.0));
+    let _ = DeleteObject(HGDIOBJ(f.title.0));
+    let _ = DeleteObject(HGDIOBJ(f.body.0));
+    let _ = DeleteObject(HGDIOBJ(f.small.0));
+    let _ = DeleteObject(HGDIOBJ(f.badge.0));
+}
+
+// ============================================================================
+// Pure-Rust premultiplied BGRA canvas for true per-pixel alpha layered widgets
+// ============================================================================
+
+struct RgbaCanvas {
+    w: i32,
+    h: i32,
+    // Straight premultiplied BGRA (4 bytes/pixel)
+    data: Vec<u8>,
+}
+
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r).max(0.0);
+    let qy = (py - cy).abs() - (hy - r).max(0.0);
+    let out = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    out + inside - r
+}
+
+fn sd_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    let e0x = bx - ax;
+    let e0y = by - ay;
+    let e1x = cx - bx;
+    let e1y = cy - by;
+    let e2x = ax - cx;
+    let e2y = ay - cy;
+    let v0x = px - ax;
+    let v0y = py - ay;
+    let v1x = px - bx;
+    let v1y = py - by;
+    let v2x = px - cx;
+    let v2y = py - cy;
+
+    let d0 = ((v0x * e0x + v0y * e0y) / (e0x * e0x + e0y * e0y)).clamp(0.0, 1.0);
+    let d1 = ((v1x * e1x + v1y * e1y) / (e1x * e1x + e1y * e1y)).clamp(0.0, 1.0);
+    let d2 = ((v2x * e2x + v2y * e2y) / (e2x * e2x + e2y * e2y)).clamp(0.0, 1.0);
+
+    let pq0x = v0x - e0x * d0;
+    let pq0y = v0y - e0y * d0;
+    let pq1x = v1x - e1x * d1;
+    let pq1y = v1y - e1y * d1;
+    let pq2x = v2x - e2x * d2;
+    let pq2y = v2y - e2y * d2;
+
+    let s = (e0x * e2y - e0y * e2x).signum();
+    let d_sq = (pq0x * pq0x + pq0y * pq0y)
+        .min(pq1x * pq1x + pq1y * pq1y)
+        .min(pq2x * pq2x + pq2y * pq2y);
+    let c0 = s * (v0x * e0y - v0y * e0x);
+    let c1 = s * (v1x * e1y - v1y * e1x);
+    let c2 = s * (v2x * e2y - v2y * e2x);
+    let sign = c0.min(c1).min(c2);
+    if sign >= 0.0 {
+        -d_sq.sqrt()
+    } else {
+        d_sq.sqrt()
+    }
+}
+
+impl RgbaCanvas {
+    fn new(w: i32, h: i32) -> Self {
+        Self {
+            w: w.max(1),
+            h: h.max(1),
+            data: vec![0u8; (w.max(1) * h.max(1) * 4) as usize],
+        }
+    }
+
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, c: Rgb, alpha: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let sa = alpha.clamp(0.0, 1.0);
+        if sa <= 0.001 {
+            return;
+        }
+        let idx = ((y * self.w + x) * 4) as usize;
+        let inv = 1.0 - sa;
+        // Premultiplied Porter-Duff SRC_OVER
+        let sr = c.r as f32 * sa;
+        let sg = c.g as f32 * sa;
+        let sb = c.b as f32 * sa;
+        let db = self.data[idx] as f32;
+        let dg = self.data[idx + 1] as f32;
+        let dr = self.data[idx + 2] as f32;
+        let da = self.data[idx + 3] as f32 / 255.0;
+        let oa = (sa + da * inv).clamp(0.0, 1.0);
+        self.data[idx] = (sb + db * inv).clamp(0.0, 255.0) as u8;
+        self.data[idx + 1] = (sg + dg * inv).clamp(0.0, 255.0) as u8;
+        self.data[idx + 2] = (sr + dr * inv).clamp(0.0, 255.0) as u8;
+        self.data[idx + 3] = (oa * 255.0).round() as u8;
+    }
+
+    fn fill_rect(&mut self, l: i32, t: i32, r: i32, b: i32, c: Rgb, alpha: u8) {
+        let a = alpha as f32 / 255.0;
+        let x0 = l.max(0);
+        let y0 = t.max(0);
+        let x1 = r.min(self.w);
+        let y1 = b.min(self.h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend_px(x, y, c, a);
+            }
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, l: i32, t: i32, r: i32, b: i32, radius: f32, c: Rgb, alpha: u8) {
+        let a_max = alpha as f32 / 255.0;
+        if a_max <= 0.001 {
+            return;
+        }
+        let cx = (l + r) as f32 * 0.5;
+        let cy = (t + b) as f32 * 0.5;
+        let hx = (r - l) as f32 * 0.5;
+        let hy = (b - t) as f32 * 0.5;
+        let rad = radius.min(hx).min(hy).max(0.0);
+        for y in t.max(0)..b.min(self.h) {
+            let py = y as f32 + 0.5;
+            for x in l.max(0)..r.min(self.w) {
+                let px = x as f32 + 0.5;
+                let sd = sd_rounded_box(px, py, cx, cy, hx, hy, rad);
+                let cov = (0.7 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(x, y, c, cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn fill_rounded_rect_grad(
+        &mut self,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        radius: f32,
+        c1: Rgb,
+        c2: Rgb,
+        alpha: u8,
+        diagonal: bool,
+    ) {
+        let a_max = alpha as f32 / 255.0;
+        let cx = (l + r) as f32 * 0.5;
+        let cy = (t + b) as f32 * 0.5;
+        let hx = (r - l) as f32 * 0.5;
+        let hy = (b - t) as f32 * 0.5;
+        let rad = radius.min(hx).min(hy).max(0.0);
+        let span_x = (r - l).max(1) as f32;
+        let span_y = (b - t).max(1) as f32;
+        for y in t.max(0)..b.min(self.h) {
+            let py = y as f32 + 0.5;
+            let ty = (y - t) as f32 / span_y;
+            for x in l.max(0)..r.min(self.w) {
+                let px = x as f32 + 0.5;
+                let sd = sd_rounded_box(px, py, cx, cy, hx, hy, rad);
+                let cov = (0.7 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let grad_t = if diagonal {
+                        ((x - l) as f32 / span_x * 0.65 + ty * 0.35).clamp(0.0, 1.0)
+                    } else {
+                        ty
+                    };
+                    self.blend_px(x, y, c1.mix(c2, grad_t), cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn stroke_rounded_rect(
+        &mut self,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        radius: f32,
+        thick: f32,
+        c1: Rgb,
+        c2: Rgb,
+        alpha: u8,
+    ) {
+        let a_max = alpha as f32 / 255.0;
+        let cx = (l + r) as f32 * 0.5;
+        let cy = (t + b) as f32 * 0.5;
+        let hx = (r - l) as f32 * 0.5 - thick * 0.5;
+        let hy = (b - t) as f32 * 0.5 - thick * 0.5;
+        let rad = radius.min(hx).min(hy).max(0.0);
+        let span_x = (r - l).max(1) as f32;
+        for y in t.max(0)..b.min(self.h) {
+            let py = y as f32 + 0.5;
+            for x in l.max(0)..r.min(self.w) {
+                let px = x as f32 + 0.5;
+                let sd = sd_rounded_box(px, py, cx, cy, hx, hy, rad).abs() - thick * 0.5;
+                let cov = (0.7 - sd).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let tx = ((x - l) as f32 / span_x).clamp(0.0, 1.0);
+                    self.blend_px(x, y, c1.mix(c2, tx), cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn fill_chamfer(&mut self, cut: f32, fill: Rgb, alpha: u8, border: Rgb, border_w: f32) {
+        let a_max = alpha as f32 / 255.0;
+        let w = self.w as f32;
+        let h = self.h as f32;
+        for y in 0..self.h {
+            let py = y as f32 + 0.5;
+            for x in 0..self.w {
+                let px = x as f32 + 0.5;
+                // Signed distance inside chamfered rect (cut top-right & bottom-left)
+                let d_l = px;
+                let d_r = w - px;
+                let d_t = py;
+                let d_b = h - py;
+                let d_tr = ((w - px) + py - cut) * std::f32::consts::FRAC_1_SQRT_2;
+                let d_bl = (px + (h - py) - cut) * std::f32::consts::FRAC_1_SQRT_2;
+                let d_in = d_l.min(d_r).min(d_t).min(d_b).min(d_tr).min(d_bl);
+                let fill_cov = (d_in + 0.3).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    self.blend_px(x, y, fill, fill_cov * a_max);
+                }
+                let border_cov = ((d_in + 0.3).min(border_w + 0.5 - d_in)).clamp(0.0, 1.0);
+                if border_cov > 0.0 && d_in >= -0.3 {
+                    self.blend_px(x, y, border, border_cov * 0.92);
+                }
+            }
+        }
+    }
+
+    fn draw_scanlines(&mut self, step: i32, c: Rgb, alpha: u8) {
+        let step = step.max(2);
+        let a = alpha as f32 / 255.0;
+        let mut y = step;
+        while y < self.h - 2 {
+            for x in 2..(self.w - 2) {
+                let idx = ((y * self.w + x) * 4) as usize;
+                if self.data[idx + 3] > 20 {
+                    self.blend_px(x, y, c, a);
+                }
+            }
+            y += step;
+        }
+    }
+
+    fn draw_aa_ring(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        diameter: i32,
+        thickness: f32,
+        frac: f32,
+        track: Rgb,
+        track_alpha: u8,
+        accent: Rgb,
+        segmented: bool,
+    ) {
+        let r_mid = diameter as f32 * 0.5 - thickness * 0.5 - 1.5;
+        let r_half = thickness * 0.5;
+        let clamped = frac.clamp(0.0, 1.0);
+        let target_angle = clamped * std::f32::consts::TAU;
+        let pad = diameter / 2 + 2;
+        let tr_a = track_alpha as f32 / 255.0;
+
+        for y in (cy - pad).max(0)..(cy + pad).min(self.h) {
+            let dy = (y as f32 + 0.5) - cy as f32;
+            for x in (cx - pad).max(0)..(cx + pad).min(self.w) {
+                let dx = (x as f32 + 0.5) - cx as f32;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r_half + 0.7 - (dist - r_mid).abs()).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                if angle < 0.0 {
+                    angle += std::f32::consts::TAU;
+                }
+                if segmented {
+                    let s_phase = (angle / (std::f32::consts::TAU / 24.0)).fract();
+                    if s_phase > 0.76 {
+                        continue;
+                    }
+                }
+                if clamped > 0.0 && angle <= target_angle {
+                    self.blend_px(x, y, accent, cov);
+                } else {
+                    self.blend_px(x, y, track, cov * tr_a);
+                }
+            }
+        }
+    }
+
+    fn draw_segmented_bar(
+        &mut self,
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        frac: f32,
+        fill: Rgb,
+        track: Rgb,
+        segments: i32,
+    ) {
+        let segs = segments.max(4);
+        let total_w = (r - l).max(1);
+        let gap = 2;
+        let seg_w = ((total_w - gap * (segs - 1)) / segs).max(2);
+        let lit = (frac.clamp(0.0, 1.0) * segs as f32).round() as i32;
+        for i in 0..segs {
+            let sl = l + i * (seg_w + gap);
+            let sr = (sl + seg_w).min(r);
+            if i < lit {
+                self.fill_rect(sl, t, sr, b, fill, 245);
+            } else {
+                self.fill_rect(sl, t, sr, b, track, 180);
+            }
+        }
+    }
+
+    fn draw_aa_capsule(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: Rgb,
+        alpha: u8,
+    ) {
+        let pad = (radius.ceil() as i32) + 2;
+        let min_x = (x0.min(x1).floor() as i32 - pad).max(0);
+        let max_x = (x0.max(x1).ceil() as i32 + pad).min(self.w);
+        let min_y = (y0.min(y1).floor() as i32 - pad).max(0);
+        let max_y = (y0.max(y1).ceil() as i32 + pad).min(self.h);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let vv = (vx * vx + vy * vy).max(0.0001);
+        let a_max = alpha as f32 / 255.0;
+
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let fx = px as f32 + 0.5;
+                let t = (((fx - x0) * vx + (fy - y0) * vy) / vv).clamp(0.0, 1.0);
+                let dx = fx - (x0 + vx * t);
+                let dy = fy - (y0 + vy * t);
+                let d = (dx * dx + dy * dy).sqrt() - radius;
+                let cov = (0.7 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, color, cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn draw_aa_circle_fill(&mut self, cx: f32, cy: f32, radius: f32, color: Rgb, alpha: u8) {
+        self.draw_aa_capsule(cx, cy, cx, cy, radius, color, alpha);
+    }
+
+    fn draw_sakura_flower(&mut self, cx: f32, cy: f32, r: f32, rot: f32, color: Rgb, alpha: u8) {
+        for i in 0..5 {
+            let ang = rot + (i as f32) * (std::f32::consts::TAU / 5.0);
+            let px = cx + ang.cos() * r * 0.56;
+            let py = cy + ang.sin() * r * 0.56;
+            self.draw_aa_circle_fill(px, py, r * 0.42, color, alpha);
+        }
+        self.draw_aa_circle_fill(cx, cy, r * 0.22, Rgb::new(255, 224, 150), alpha);
+    }
+
+    fn draw_manga_halftone(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, step: i32, color: Rgb, max_r: f32) {
+        let step = step.max(4);
+        let span_x = (x1 - x0).max(1) as f32;
+        let span_y = (y1 - y0).max(1) as f32;
+        let mut y = y0;
+        let mut row = 0;
+        while y < y1 {
+            let off = if (row % 2) == 1 { step / 2 } else { 0 };
+            let mut x = x0 + off;
+            let ty = ((y - y0) as f32 / span_y).clamp(0.0, 1.0);
+            while x < x1 {
+                let tx = ((x - x0) as f32 / span_x).clamp(0.0, 1.0);
+                let strength = (tx * 0.72 + (1.0 - ty) * 0.55 - 0.35).clamp(0.0, 1.0);
+                if strength > 0.08 {
+                    self.draw_aa_circle_fill(x as f32, y as f32, max_r * strength, color, (strength * 120.0) as u8);
+                }
+                x += step;
+            }
+            y += step;
+            row += 1;
+        }
+    }
+
+    fn draw_hazard_stripes(&mut self, l: i32, t: i32, r: i32, b: i32, stripe_w: i32, color: Rgb, alpha: u8) {
+        let sw = stripe_w.max(4);
+        let period = sw * 2;
+        for y in t.max(0)..b.min(self.h) {
+            for x in l.max(0)..r.min(self.w) {
+                if ((x + y) % period) < sw {
+                    self.blend_px(x, y, color, alpha as f32 / 255.0);
+                }
+            }
+        }
+    }
+
+    fn draw_diamond(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, alpha: u8) {
+        self.draw_triangle(cx, cy - r, cx + r * 0.75, cy, cx, cy + r, color, alpha);
+        self.draw_triangle(cx, cy - r, cx - r * 0.75, cy, cx, cy + r, color, alpha);
+    }
+
+    fn draw_vapor_sun(&mut self, cx: f32, cy: f32, radius: f32) {
+        let x0 = (cx - radius).floor() as i32 - 2;
+        let x1 = (cx + radius).ceil() as i32 + 2;
+        let y0 = (cy - radius).floor() as i32 - 2;
+        let y1 = (cy + radius).ceil() as i32 + 2;
+        for y in y0.max(0)..y1.min(self.h) {
+            let py = y as f32 + 0.5;
+            let ty = ((py - (cy - radius)) / (radius * 2.0)).clamp(0.0, 1.0);
+            if ty > 0.48 {
+                let slice_pos = ((ty - 0.48) * 14.0).fract();
+                if slice_pos < (0.16 + (ty - 0.48) * 0.55).min(0.68) {
+                    continue;
+                }
+            }
+            let col = if ty < 0.5 {
+                Rgb::new(255, 224, 102).mix(Rgb::new(255, 118, 96), ty * 2.0)
+            } else {
+                Rgb::new(255, 118, 96).mix(Rgb::new(255, 62, 165), (ty - 0.5) * 2.0)
+            };
+            for x in x0.max(0)..x1.min(self.w) {
+                let dx = (x as f32 + 0.5) - cx;
+                let dy = py - cy;
+                let cov = (radius + 0.6 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(x, y, col, cov * 0.85);
+                }
+            }
+        }
+    }
+
+    fn draw_vapor_grid(&mut self, top_y: i32, bot_y: i32, color: Rgb, alpha: u8) {
+        let gh = (bot_y - top_y).max(1) as f32;
+        let cx = self.w as f32 * 0.5;
+        for i in 0..4 {
+            let frac = (i as f32 / 3.0).powf(1.5);
+            let y = top_y + (gh * frac).round() as i32;
+            self.fill_rect(6, y, self.w - 6, y + 1, color, (alpha as f32 * (0.35 + frac * 0.65)) as u8);
+        }
+        for k in -4..=4 {
+            let x0 = cx + k as f32 * (self.w as f32 * 0.06);
+            let x1 = cx + k as f32 * (self.w as f32 * 0.16);
+            self.draw_aa_capsule(x0, top_y as f32, x1, bot_y as f32, 0.55, color, (alpha as f32 * 0.6) as u8);
+        }
+    }
+
+    fn blit_pbgra_centered(&mut self, photo: &DecodedPhoto, dst_l: i32, dst_t: i32, dst_r: i32, dst_b: i32, round_r: f32) {
+        let dw = (dst_r - dst_l).max(1);
+        let dh = (dst_b - dst_t).max(1);
+        let ox = dst_l + (dw - photo.w) / 2;
+        let oy = dst_t + (dh - photo.h) / 2;
+        let cx = (dst_l + dst_r) as f32 * 0.5;
+        let cy = (dst_t + dst_b) as f32 * 0.5;
+        let hx = dw as f32 * 0.5;
+        let hy = dh as f32 * 0.5;
+
+        for sy in 0..photo.h {
+            let dy = oy + sy;
+            if dy < dst_t || dy >= dst_b || dy < 0 || dy >= self.h {
+                continue;
+            }
+            for sx in 0..photo.w {
+                let dx = ox + sx;
+                if dx < dst_l || dx >= dst_r || dx < 0 || dx >= self.w {
+                    continue;
+                }
+                let mask = if round_r > 0.5 {
+                    let sd = sd_rounded_box(dx as f32 + 0.5, dy as f32 + 0.5, cx, cy, hx, hy, round_r);
+                    (0.7 - sd).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if mask <= 0.004 {
+                    continue;
+                }
+                let si = ((sy * photo.w + sx) * 4) as usize;
+                let sa = (photo.data[si + 3] as f32 / 255.0) * mask;
+                if sa <= 0.004 {
+                    continue;
+                }
+                let sb = photo.data[si] as f32 * mask;
+                let sg = photo.data[si + 1] as f32 * mask;
+                let sr = photo.data[si + 2] as f32 * mask;
+                let di = ((dy * self.w + dx) * 4) as usize;
+                let inv = 1.0 - sa;
+                let da = self.data[di + 3] as f32 / 255.0;
+                self.data[di] = (sb + self.data[di] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 1] = (sg + self.data[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 2] = (sr + self.data[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 3] = ((sa + da * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    fn draw_aa_circle_stroke(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thick: f32,
+        color: Rgb,
+        alpha: u8,
+    ) {
+        let pad = (radius + thick).ceil() as i32 + 2;
+        let x0 = (cx.floor() as i32 - pad).max(0);
+        let x1 = (cx.ceil() as i32 + pad).min(self.w);
+        let y0 = (cy.floor() as i32 - pad).max(0);
+        let y1 = (cy.ceil() as i32 + pad).min(self.h);
+        let a_max = alpha as f32 / 255.0;
+        let half = thick * 0.5;
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (half + 0.7 - (dist - radius).abs()).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(px, py, color, cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn draw_triangle(&mut self, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: Rgb, alpha: u8) {
+        let x0 = (ax.min(bx).min(cx).floor() as i32 - 2).max(0);
+        let x1 = (ax.max(bx).max(cx).ceil() as i32 + 2).min(self.w);
+        let y0 = (ay.min(by).min(cy).floor() as i32 - 2).max(0);
+        let y1 = (ay.max(by).max(cy).ceil() as i32 + 2).min(self.h);
+        let a_max = alpha as f32 / 255.0;
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let d = sd_triangle(px, py, ax, ay, bx, by, cx, cy);
+                let cov = (0.7 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_px(x, y, color, cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn draw_media_glyph(&mut self, r: RECT, glyph: MediaCommand, is_playing: bool, color: Rgb) {
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let s = ((r.right - r.left).min(r.bottom - r.top) as f32) * 0.25;
+        match glyph {
+            MediaCommand::TogglePlayPause if is_playing => {
+                let bw = (s * 0.52).max(2.0);
+                let gap = (s * 0.34).max(2.0);
+                self.fill_rounded_rect(
+                    (cx - gap - bw).round() as i32,
+                    (cy - s * 1.15).round() as i32,
+                    (cx - gap).round() as i32,
+                    (cy + s * 1.15).round() as i32,
+                    1.0,
+                    color,
+                    255,
+                );
+                self.fill_rounded_rect(
+                    (cx + gap).round() as i32,
+                    (cy - s * 1.15).round() as i32,
+                    (cx + gap + bw).round() as i32,
+                    (cy + s * 1.15).round() as i32,
+                    1.0,
+                    color,
+                    255,
+                );
+            }
+            MediaCommand::TogglePlayPause => {
+                self.draw_triangle(
+                    cx - s * 0.72,
+                    cy - s * 1.15,
+                    cx - s * 0.72,
+                    cy + s * 1.15,
+                    cx + s * 1.1,
+                    cy,
+                    color,
+                    255,
+                );
+            }
+            MediaCommand::Next => {
+                self.draw_triangle(
+                    cx - s * 0.95,
+                    cy - s * 0.9,
+                    cx - s * 0.95,
+                    cy + s * 0.9,
+                    cx + s * 0.48,
+                    cy,
+                    color,
+                    255,
+                );
+                self.fill_rect(
+                    (cx + s * 0.58).round() as i32,
+                    (cy - s * 0.9).round() as i32,
+                    (cx + s * 0.92).round() as i32,
+                    (cy + s * 0.9).round() as i32,
+                    color,
+                    255,
+                );
+            }
+            MediaCommand::Previous => {
+                self.draw_triangle(
+                    cx + s * 0.95,
+                    cy - s * 0.9,
+                    cx + s * 0.95,
+                    cy + s * 0.9,
+                    cx - s * 0.48,
+                    cy,
+                    color,
+                    255,
+                );
+                self.fill_rect(
+                    (cx - s * 0.92).round() as i32,
+                    (cy - s * 0.9).round() as i32,
+                    (cx - s * 0.58).round() as i32,
+                    (cy + s * 0.9).round() as i32,
+                    color,
+                    255,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_alpha_text(
+        &mut self,
+        scratch_dc: HDC,
+        font: HFONT,
+        text: &str,
+        rect: RECT,
+        color: Rgb,
+        alpha: u8,
+        flags: u32,
+        letter_spacing: i32,
+        shadow: bool,
+    ) {
+        let rw = (rect.right - rect.left).max(1);
+        let rh = (rect.bottom - rect.top).max(1);
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rw,
+                biHeight: -rh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(scratch_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(dib) = dib else {
+            return;
+        };
+        if dib.is_invalid() || bits.is_null() {
+            return;
+        }
+        let old_bmp = SelectObject(scratch_dc, HGDIOBJ(dib.0));
+        let old_f = SelectObject(scratch_dc, HGDIOBJ(font.0));
+        let _ = SetBkMode(scratch_dc, OPAQUE);
+        SetBkColor(scratch_dc, COLORREF(0));
+        SetTextColor(scratch_dc, COLORREF(0x00FF_FFFF));
+        let old_extra = SetTextCharacterExtra(scratch_dc, letter_spacing);
+
+        let mut local = mk_rect(0, 0, rw, rh);
+        let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+        let _ = DrawTextW(
+            scratch_dc,
+            &mut wide,
+            &mut local,
+            windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | DT_NOPREFIX.0),
+        );
+        let _ = GdiFlush();
+
+        let src = std::slice::from_raw_parts(bits as *const u8, (rw * rh * 4) as usize);
+        let fg_a = alpha as f32 / 255.0;
+
+        // Pixel-exact optical horizontal centering when DT_CENTER is used
+        // (fixes SetTextCharacterExtra trailing advance shifting Mond day/date right).
+        let x_shift = if (flags & DT_CENTER.0) != 0 {
+            let mut min_x = rw;
+            let mut max_x = -1i32;
+            for py in 0..rh {
+                for px in 0..rw {
+                    let si = ((py * rw + px) * 4) as usize;
+                    let lum = src[si].max(src[si + 1]).max(src[si + 2]);
+                    if lum > 10 {
+                        if px < min_x {
+                            min_x = px;
+                        }
+                        if px > max_x {
+                            max_x = px;
+                        }
+                    }
+                }
+            }
+            if max_x >= min_x {
+                let ink_center = (min_x + max_x) / 2;
+                (rw / 2) - ink_center
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if shadow {
+            let sh_col = Rgb::new(0, 0, 0);
+            for py in 0..rh {
+                for px in 0..rw {
+                    let si = ((py * rw + px) * 4) as usize;
+                    let lum = (src[si].max(src[si + 1]).max(src[si + 2])) as f32 / 255.0;
+                    if lum > 0.04 {
+                        self.blend_px(
+                            rect.left + px + x_shift + 1,
+                            rect.top + py + 2,
+                            sh_col,
+                            lum * 0.52,
+                        );
+                    }
+                }
+            }
+        }
+        for py in 0..rh {
+            for px in 0..rw {
+                let si = ((py * rw + px) * 4) as usize;
+                let lum = (src[si].max(src[si + 1]).max(src[si + 2])) as f32 / 255.0;
+                if lum > 0.01 {
+                    self.blend_px(rect.left + px + x_shift, rect.top + py, color, lum * fg_a);
+                }
+            }
+        }
+
+        let _ = SetTextCharacterExtra(scratch_dc, old_extra);
+        let _ = SelectObject(scratch_dc, old_f);
+        let _ = SelectObject(scratch_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+    }
+
+    unsafe fn flush_to_layered_window(
+        &self,
+        hwnd: HWND,
+        scratch_dc: HDC,
+        const_alpha: u8,
+        move_pos: Option<POINT>,
+    ) {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.w,
+                biHeight: -self.h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(scratch_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return;
+        };
+        if dib.is_invalid() || bits.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(self.data.as_ptr(), bits as *mut u8, self.data.len());
+        let old_bmp = SelectObject(scratch_dc, HGDIOBJ(dib.0));
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE {
+            cx: self.w,
+            cy: self.h,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: windows::Win32::Graphics::Gdi::AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: const_alpha,
+            AlphaFormat: windows::Win32::Graphics::Gdi::AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            HDC::default(),
+            move_pos.as_ref().map(|p| p as *const POINT),
+            Some(&sz),
+            scratch_dc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        let _ = SelectObject(scratch_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+    }
+}
+
+// ============================================================================
+// GDI helpers (used by Desk widget hosting native EDIT controls)
+// ============================================================================
+
+unsafe fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: COLORREF, width: i32) {
+    let pen = CreatePen(PS_SOLID, width, color);
+    let old = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = MoveToEx(hdc, x1, y1, None);
+    let _ = LineTo(hdc, x2, y2);
+    let _ = SelectObject(hdc, old);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_rounded_box(
+    hdc: HDC,
+    r: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: COLORREF,
+    border_w: i32,
+) {
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, border_w, border);
+    let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    let _ = SelectObject(hdc, old_b);
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_chamfer_frame(
+    hdc: HDC,
+    w: i32,
+    h: i32,
+    cut: i32,
+    fill: COLORREF,
+    border: COLORREF,
+    border_w: i32,
+) {
+    let pts = [
+        POINT { x: 0, y: 0 },
+        POINT { x: w - cut, y: 0 },
+        POINT { x: w - 1, y: cut },
+        POINT { x: w - 1, y: h - 1 },
+        POINT { x: cut, y: h - 1 },
+        POINT { x: 0, y: h - cut },
+    ];
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, border_w, border);
+    let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = Polygon(hdc, &pts);
+    let _ = SelectObject(hdc, old_b);
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+unsafe fn draw_desk_aa_ring(
+    hdc: HDC,
+    cx: i32,
+    cy: i32,
+    diameter: i32,
+    thickness: f32,
+    frac: f32,
+    bg: Rgb,
+    bg2: Rgb,
+    win_h: i32,
+    gradient: bool,
+    track: Rgb,
+    accent: Rgb,
+    segmented: bool,
+    scanline: Option<(Rgb, i32)>,
+) {
+    let d = diameter.max(16);
+    let top_y = cy - d / 2;
+    let sc_step = scanline.map(|(_, st)| st.max(2)).unwrap_or(0);
+    let sc_col = scanline.map(|(c, _)| c).unwrap_or(bg);
+
+    let half = d as f32 * 0.5;
+    let r_mid = half - thickness * 0.5 - 1.5;
+    let r_half = thickness * 0.5;
+    let clamped = frac.clamp(0.0, 1.0);
+    let target_angle = clamped * std::f32::consts::TAU;
+
+    let mut pixels = vec![0u8; (d * d * 4) as usize];
+    for py in 0..d {
+        let dy = (py as f32 + 0.5) - half;
+        let wy = top_y + py;
+        let base_c = if gradient && win_h > 1 {
+            bg.mix(bg2, wy as f32 / win_h as f32)
+        } else {
+            bg
+        };
+        let p_base = if sc_step > 0 && wy % sc_step == 0 {
+            sc_col
+        } else {
+            base_c
+        };
+        for px in 0..d {
+            let dx = (px as f32 + 0.5) - half;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring_cov = (r_half + 0.7 - (dist - r_mid).abs()).clamp(0.0, 1.0);
+
+            let mut out = p_base;
+            if ring_cov > 0.0 {
+                let mut angle = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                if angle < 0.0 {
+                    angle += std::f32::consts::TAU;
+                }
+                let seg_gap = segmented && (angle / (std::f32::consts::TAU / 24.0)).fract() > 0.76;
+                if !seg_gap {
+                    let fg = if clamped > 0.0 && angle <= target_angle {
+                        accent
+                    } else {
+                        track
+                    };
+                    out = p_base.mix(fg, ring_cov);
+                }
+            }
+            let idx = ((py * d + px) * 4) as usize;
+            pixels[idx] = out.b;
+            pixels[idx + 1] = out.g;
+            pixels[idx + 2] = out.r;
+            pixels[idx + 3] = 255;
+        }
+    }
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: d,
+            biHeight: -d,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _ = SetDIBitsToDevice(
+        hdc,
+        cx - d / 2,
+        top_y,
+        d as u32,
+        d as u32,
+        0,
+        0,
+        0,
+        d as u32,
+        pixels.as_ptr() as *const _,
+        &info,
+        DIB_RGB_COLORS,
+    );
+}
+
+unsafe fn draw_label(
+    hdc: HDC,
+    font: HFONT,
+    text: &str,
+    mut rect: RECT,
+    color: COLORREF,
+    flags: u32,
+) {
+    let old_f = SelectObject(hdc, HGDIOBJ(font.0));
+    SetTextColor(hdc, color);
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    let _ = DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rect,
+        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags | DT_NOPREFIX.0),
+    );
+    let _ = SelectObject(hdc, old_f);
+}
+
+unsafe fn read_edit_text(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let got = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..got.max(0) as usize])
+}
+
+fn format_clock_full(clock_24h: bool, show_seconds: bool) -> (String, String, String, String, &'static str, u16) {
+    let st = unsafe { GetLocalTime() };
+    let hh = if clock_24h {
+        format!("{:02}", st.wHour)
+    } else {
+        let h12 = match st.wHour % 12 {
+            0 => 12,
+            v => v,
+        };
+        format!("{:02}", h12)
+    };
+    let mm = format!("{:02}", st.wMinute);
+    let time = if clock_24h {
+        if show_seconds {
+            format!("{hh}:{mm}:{:02}", st.wSecond)
+        } else {
+            format!("{hh}:{mm}")
+        }
+    } else {
+        let suffix = if st.wHour < 12 { "AM" } else { "PM" };
+        if show_seconds {
+            format!("{hh}:{mm}:{:02} {suffix}", st.wSecond)
+        } else {
+            format!("{hh}:{mm} {suffix}")
+        }
+    };
+    let day_name = match st.wDayOfWeek {
+        0 => "SUNDAY",
+        1 => "MONDAY",
+        2 => "TUESDAY",
+        3 => "WEDNESDAY",
+        4 => "THURSDAY",
+        5 => "FRIDAY",
+        _ => "SATURDAY",
+    };
+    let month_full = match st.wMonth {
+        1 => "JANUARY",
+        2 => "FEBRUARY",
+        3 => "MARCH",
+        4 => "APRIL",
+        5 => "MAY",
+        6 => "JUNE",
+        7 => "JULY",
+        8 => "AUGUST",
+        9 => "SEPTEMBER",
+        10 => "OCTOBER",
+        11 => "NOVEMBER",
+        _ => "DECEMBER",
+    };
+    let date = format!("{} {month_full}, {}", st.wDay, st.wYear);
+    (time, hh, mm, date, day_name, st.wSecond)
+}
+
+fn format_mm_ss(secs: u32) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+unsafe fn apply_desk_region(hwnd: HWND, w: i32, h: i32, style: WidgetStyle, scale: f32) {
+    let rgn = if matches!(style, WidgetStyle::Cyber | WidgetStyle::Mecha) {
+        let cut = sc(14, scale);
+        let pts = [
+            POINT { x: 0, y: 0 },
+            POINT { x: w - cut, y: 0 },
+            POINT { x: w + 1, y: cut },
+            POINT { x: w + 1, y: h + 1 },
+            POINT { x: cut, y: h + 1 },
+            POINT { x: 0, y: h - cut },
+        ];
+        CreatePolygonRgn(&pts, WINDING)
+    } else if style == WidgetStyle::Manga {
+        CreateRoundRectRgn(0, 0, w + 1, h + 1, 0, 0)
+    } else if style == WidgetStyle::Retro {
+        CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(6, scale), sc(6, scale))
+    } else {
+        CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(16, scale), sc(16, scale))
+    };
+    if !rgn.is_invalid() {
+        let _ = SetWindowRgn(hwnd, rgn, true);
+    }
+}
+
+impl WidgetShared {
+    fn eff_scale_for(&self, kind: WidgetKind) -> f32 {
+        let pct = self.cfg.effective_scale(self.placement_for(kind));
+        self.dpi_scale * (pct as f32 / 100.0)
+    }
+
+    fn style_for(&self, kind: WidgetKind) -> WidgetStyle {
+        self.cfg.effective_style(self.placement_for(kind))
+    }
+
+    fn palette_for_kind(&self, kind: WidgetKind) -> Palette {
+        let place = self.placement_for(kind);
+        let mut pal = palette_for(
+            self.cfg.effective_style(place),
+            self.cfg.effective_accent(place),
+        );
+        pal.frameless = self.cfg.effective_frameless(place, pal.frameless);
+        pal
+    }
+
+    fn ensure_fonts(&mut self, kind: WidgetKind) -> &Fonts {
+        let place = self.placement_for(kind);
+        let style = self.cfg.effective_style(place);
+        let font_ov = self.cfg.effective_font(place);
+        let scale = self.eff_scale_for(kind);
+        let key = (style, font_ov, (scale * 100.0).round() as u32);
+        let slot_i = kind.idx();
+        let needs_rebuild = match self.font_slots[slot_i] {
+            Some(ref slot) => slot.key != key,
+            None => true,
+        };
+        if needs_rebuild {
+            unsafe {
+                if let Some(old) = self.font_slots[slot_i].take() {
+                    delete_fonts(&old.fonts);
+                }
+                let fonts = build_fonts(style, font_ov, scale, kind.is_layered_dib());
+                self.font_slots[slot_i] = Some(FontSlot { key, fonts });
+            }
+        }
+        &self.font_slots[slot_i].as_ref().unwrap().fonts
+    }
+
+    fn refresh_desk_resources(&mut self) {
+        let style = self.style_for(WidgetKind::Desk);
+        let font_ov = self.cfg.effective_font(&self.cfg.desk);
+        let pal = self.palette_for_kind(WidgetKind::Desk);
+        let _ = self.ensure_fonts(WidgetKind::Desk);
+        if self.applied_desk_style != style
+            || self.applied_desk_font != font_ov
+            || self.cfg.effective_accent(&self.cfg.desk).is_some()
+        {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.desk_brush.0));
+                self.desk_brush = CreateSolidBrush(pal.input.to_colorref());
+                if let Some(ref slot) = self.font_slots[WidgetKind::Desk.idx()] {
+                    if !self.note_edit.is_invalid() {
+                        let _ = SendMessageW(
+                            self.note_edit,
+                            WM_SETFONT,
+                            WPARAM(slot.fonts.small.0 as usize),
+                            LPARAM(1),
+                        );
+                    }
+                    if !self.todo_edit.is_invalid() {
+                        let _ = SendMessageW(
+                            self.todo_edit,
+                            WM_SETFONT,
+                            WPARAM(slot.fonts.small.0 as usize),
+                            LPARAM(1),
+                        );
+                    }
+                }
+            }
+            self.applied_desk_style = style;
+            self.applied_desk_font = font_ov;
+        }
+
+        let n_style = self.style_for(WidgetKind::Note);
+        let n_font = self.cfg.effective_font(&self.cfg.note);
+        let n_pal = self.palette_for_kind(WidgetKind::Note);
+        let _ = self.ensure_fonts(WidgetKind::Note);
+        if self.applied_note_style != n_style
+            || self.applied_note_font != n_font
+            || self.cfg.effective_accent(&self.cfg.note).is_some()
+        {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.note_brush.0));
+                self.note_brush = CreateSolidBrush(n_pal.input.to_colorref());
+                if let Some(ref slot) = self.font_slots[WidgetKind::Note.idx()] {
+                    if !self.standalone_note_edit.is_invalid() {
+                        let _ = SendMessageW(
+                            self.standalone_note_edit,
+                            WM_SETFONT,
+                            WPARAM(slot.fonts.small.0 as usize),
+                            LPARAM(1),
+                        );
+                    }
+                }
+            }
+            self.applied_note_style = n_style;
+            self.applied_note_font = n_font;
+        }
+
+        let t_style = self.style_for(WidgetKind::Todo);
+        let t_font = self.cfg.effective_font(&self.cfg.todo);
+        let t_pal = self.palette_for_kind(WidgetKind::Todo);
+        let _ = self.ensure_fonts(WidgetKind::Todo);
+        if self.applied_todo_style != t_style
+            || self.applied_todo_font != t_font
+            || self.cfg.effective_accent(&self.cfg.todo).is_some()
+        {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.todo_brush.0));
+                self.todo_brush = CreateSolidBrush(t_pal.input.to_colorref());
+                if let Some(ref slot) = self.font_slots[WidgetKind::Todo.idx()] {
+                    if !self.standalone_todo_edit.is_invalid() {
+                        let _ = SendMessageW(
+                            self.standalone_todo_edit,
+                            WM_SETFONT,
+                            WPARAM(slot.fonts.small.0 as usize),
+                            LPARAM(1),
+                        );
+                    }
+                }
+            }
+            self.applied_todo_style = t_style;
+            self.applied_todo_font = t_font;
+        }
+    }
+
+    fn hwnd_for(&self, kind: WidgetKind) -> HWND {
+        match kind {
+            WidgetKind::Clock => self.clock_hwnd,
+            WidgetKind::SysMon => self.sysmon_hwnd,
+            WidgetKind::Media => self.media_hwnd,
+            WidgetKind::Visualizer => self.visualizer_hwnd,
+            WidgetKind::Desk => self.desk_hwnd,
+            WidgetKind::Note => self.note_hwnd,
+            WidgetKind::Todo => self.todo_hwnd,
+            WidgetKind::Pomodoro => self.pomo_hwnd,
+            WidgetKind::Network => self.network_hwnd,
+            WidgetKind::Gpu => self.gpu_hwnd,
+            WidgetKind::Dock => self.dock_hwnd,
+            WidgetKind::Photo => self.photo_hwnd,
+        }
+    }
+
+    fn placement_for(&self, kind: WidgetKind) -> &crate::config::WidgetPlacement {
+        match kind {
+            WidgetKind::Clock => &self.cfg.clock,
+            WidgetKind::SysMon => &self.cfg.sysmon,
+            WidgetKind::Media => &self.cfg.media,
+            WidgetKind::Visualizer => &self.cfg.visualizer,
+            WidgetKind::Desk => &self.cfg.desk,
+            WidgetKind::Note => &self.cfg.note,
+            WidgetKind::Todo => &self.cfg.todo,
+            WidgetKind::Pomodoro => &self.cfg.pomodoro,
+            WidgetKind::Network => &self.cfg.network,
+            WidgetKind::Gpu => &self.cfg.gpu,
+            WidgetKind::Dock => &self.cfg.dock,
+            WidgetKind::Photo => &self.cfg.photo,
+        }
+    }
+
+    fn sample_system_stats(&mut self) {
+        unsafe {
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let i = filetime_u64(idle);
+                let t = filetime_u64(kernel).saturating_add(filetime_u64(user));
+                if let Some(prev) = self.cpu_prev.replace(CpuPrev { idle: i, total: t }) {
+                    let dt = t.saturating_sub(prev.total);
+                    let di = i.saturating_sub(prev.idle);
+                    if dt > 0 {
+                        let busy = dt.saturating_sub(di);
+                        self.cpu_pct = ((busy * 100) / dt).min(100) as u32;
+                    }
+                }
+            }
+
+            let mut mem = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut mem).is_ok() && mem.ullTotalPhys > 0 {
+                let total_gb = mem.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+                let used_gb = mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys) as f64
+                    / (1024.0 * 1024.0 * 1024.0);
+                self.ram_total_gb = total_gb as f32;
+                self.ram_used_gb = used_gb as f32;
+                self.ram_pct = mem.dwMemoryLoad.min(100);
+            }
+        }
+        // Sample fixed drives on first run and every 10 ticks (~10s) to avoid disk churn.
+        if self.drive_tick_counter == 0 || self.drives.is_empty() {
+            self.drives = sample_fixed_drives();
+            self.drive_tick_counter = 10;
+        } else {
+            self.drive_tick_counter = self.drive_tick_counter.saturating_sub(1);
+        }
+    }
+
+    fn tick_pomodoro(&mut self) -> bool {
+        if !self.pomo.running {
+            self.pomo.last_tick = None;
+            return false;
+        }
+        let now = Instant::now();
+        let elapsed = match self.pomo.last_tick {
+            Some(prev) => {
+                let secs = now.saturating_duration_since(prev).as_secs();
+                if secs == 0 {
+                    return false;
+                }
+                self.pomo.last_tick = Some(prev + std::time::Duration::from_secs(secs));
+                secs.min(3600) as u32
+            }
+            None => {
+                self.pomo.last_tick = Some(now);
+                return false;
+            }
+        };
+
+        if elapsed >= self.pomo.remaining_secs {
+            self.pomo.running = false;
+            self.pomo.last_tick = None;
+            if self.pomo.is_break {
+                self.pomo.is_break = false;
+                self.pomo.remaining_secs = self.cfg.pomodoro_minutes.max(1) * 60;
+                self.pomo.done_banner = Some("Break done");
+            } else {
+                self.pomo.is_break = true;
+                self.pomo.remaining_secs = self.cfg.break_minutes.max(1) * 60;
+                self.pomo.done_banner = Some("Focus complete");
+            }
+        } else {
+            self.pomo.remaining_secs -= elapsed;
+        }
+        true
+    }
+
+    fn notify_save(&mut self) {
+        self.dirty_config = true;
+        unsafe {
+            let _ = PostMessageW(self.control_hwnd, WM_APP_WIDGET_SAVE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn sync_desk_controls(&mut self) {
+        if self.desk_hwnd.is_invalid() {
+            return;
+        }
+        let scale = self.eff_scale_for(WidgetKind::Desk);
+        let (bw, bh) = base_size(WidgetKind::Desk, self.style_for(WidgetKind::Desk));
+        let dw = sc(bw, scale);
+        let dh = sc(bh, scale);
+        let pad = sc(12, scale);
+        let show_note = self.cfg.desk.enabled && !self.cfg.edit_mode && self.cfg.desk_tab == 0;
+        let show_todo = self.cfg.desk.enabled && !self.cfg.edit_mode && self.cfg.desk_tab == 1;
+        unsafe {
+            if !self.note_edit.is_invalid() {
+                let _ = MoveWindow(
+                    self.note_edit,
+                    pad,
+                    sc(52, scale),
+                    dw - pad * 2,
+                    dh - sc(80, scale),
+                    false,
+                );
+                if show_note {
+                    self.syncing_note_text = true;
+                    let win_text = self.cfg.note_text.replace('\n', "\r\n");
+                    let current = read_edit_text(self.note_edit);
+                    if current != win_text {
+                        let wide = to_wide(&win_text);
+                        let _ = SetWindowTextW(self.note_edit, PCWSTR(wide.as_ptr()));
+                    }
+                    self.syncing_note_text = false;
+                    let _ = ShowWindow(self.note_edit, SW_SHOWNOACTIVATE);
+                } else {
+                    let _ = ShowWindow(self.note_edit, SW_HIDE);
+                }
+            }
+            if !self.todo_edit.is_invalid() {
+                let _ = MoveWindow(
+                    self.todo_edit,
+                    pad,
+                    dh - sc(38, scale),
+                    dw - pad * 2 - sc(36, scale),
+                    sc(26, scale),
+                    false,
+                );
+                let _ = ShowWindow(
+                    self.todo_edit,
+                    if show_todo {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Layered RGBA Canvas rendering (Clock, SysMon, Media)
+    // ------------------------------------------------------------------------
+
+    fn paint_layered_backdrop(&self, cv: &mut RgbaCanvas, pal: &Palette, scale: f32) {
+        let w = cv.w;
+        let h = cv.h;
+        let edit_border = Rgb::new(232, 106, 31);
+
+        if pal.frameless {
+            if self.cfg.edit_mode {
+                cv.fill_rounded_rect(0, 0, w, h, sc(14, scale) as f32, pal.bg, 110);
+                cv.stroke_rounded_rect(
+                    0,
+                    0,
+                    w,
+                    h,
+                    sc(14, scale) as f32,
+                    2.0,
+                    edit_border,
+                    edit_border,
+                    235,
+                );
+            }
+            return;
+        }
+
+        let border = if self.cfg.edit_mode {
+            edit_border
+        } else {
+            pal.border
+        };
+        let bw = if self.cfg.edit_mode {
+            (2.0 * scale).max(2.0)
+        } else {
+            1.2
+        };
+
+        if pal.chamfer && !pal.mecha {
+            cv.fill_chamfer(sc(14, scale) as f32, pal.bg, 245, border, bw);
+            cv.draw_scanlines(sc(4, scale).max(3), Rgb::new(14, 28, 44), 120);
+            let bl = sc(14, scale);
+            cv.fill_rect(2, 2, bl, 4, pal.accent, 255);
+            cv.fill_rect(2, 2, 4, bl, pal.accent, 255);
+            cv.fill_rect(w - bl, h - 4, w - 2, h - 2, pal.accent2, 255);
+            cv.fill_rect(w - 4, h - bl, w - 2, h - 2, pal.accent2, 255);
+        } else if pal.robik {
+            let rad = sc(14, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 245, false);
+            // Signature Robik top ribbon clipped strictly inside the rounded card SDF.
+            let ribbon_h = sc(5, scale).max(4);
+            let cx = w as f32 * 0.5;
+            let cy = h as f32 * 0.5;
+            for ry in 0..ribbon_h {
+                let py = ry as f32 + 0.5;
+                for rx in 0..w {
+                    let px = rx as f32 + 0.5;
+                    let sd = sd_rounded_box(px, py, cx, cy, cx, cy, rad);
+                    let cov = (0.7 - sd).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        let t = rx as f32 / w.max(1) as f32;
+                        cv.blend_px(rx, ry, pal.accent3.mix(pal.accent2, t), cov);
+                    }
+                }
+            }
+            // Soft right-edge warm glow wash (smooth horizontal fade, no sharp seam)
+            let glow_w = sc(120, scale).min(w);
+            let glow_h = sc(56, scale).min(h);
+            for gy in 0..glow_h {
+                let fy = 1.0 - (gy as f32 / glow_h as f32);
+                for gx in 0..glow_w {
+                    let fx = gx as f32 / glow_w as f32;
+                    let a = (fx * fx * fy * fy * 0.14).clamp(0.0, 1.0);
+                    if a > 0.004 {
+                        let px = w - glow_w + gx;
+                        let sd = sd_rounded_box(px as f32 + 0.5, gy as f32 + 0.5, cx, cy, cx, cy, rad);
+                        if sd <= 0.0 {
+                            cv.blend_px(px, gy, pal.accent.mix(pal.accent3, fx), a);
+                        }
+                    }
+                }
+            }
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw, border, pal.accent.mix(border, 0.5), 220);
+        } else if pal.neon {
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 245, false);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent, pal.accent2, 240);
+            // Subtle top inner sheen
+            cv.fill_rect(sc(18, scale), 2, w - sc(18, scale), 3, Rgb::new(255, 255, 255), 35);
+        } else if pal.sakura {
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 244, true);
+            cv.draw_sakura_flower(w as f32 - sc(24, scale) as f32, sc(22, scale) as f32, sc(13, scale) as f32, 0.25, pal.accent, 115);
+            cv.draw_sakura_flower(w as f32 - sc(48, scale) as f32, sc(42, scale) as f32, sc(7, scale) as f32, 0.9, pal.accent2, 95);
+            cv.draw_sakura_flower(sc(22, scale) as f32, h as f32 - sc(20, scale) as f32, sc(9, scale) as f32, 0.6, pal.accent, 85);
+            cv.draw_aa_capsule(w as f32 - sc(86, scale) as f32, sc(18, scale) as f32, w as f32 - sc(80, scale) as f32, sc(21, scale) as f32, 2.2, pal.accent2, 120);
+            cv.draw_aa_capsule(sc(52, scale) as f32, h as f32 - sc(16, scale) as f32, sc(58, scale) as f32, h as f32 - sc(19, scale) as f32, 1.8, pal.accent, 110);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.2), pal.border, pal.accent3, 215);
+            cv.stroke_rounded_rect(sc(4, scale), sc(4, scale), w - sc(4, scale), h - sc(4, scale), (rad - 3.0).max(4.0), 0.9, pal.accent2, pal.accent, 90);
+        } else if pal.manga {
+            let off = sc(5, scale).max(4);
+            let pw = w - off;
+            let ph = h - off;
+            cv.fill_rect(off, off, w, h, Rgb::new(14, 14, 18), 245);
+            cv.fill_rect(0, 0, pw, ph, pal.bg, 252);
+            cv.draw_manga_halftone(pw / 2, 2, pw - 2, ph / 2 + sc(16, scale), sc(6, scale).max(5), Rgb::new(28, 26, 32), 2.1 * scale);
+            cv.fill_rect(0, 0, sc(8, scale).max(6), ph, pal.accent, 255);
+            cv.stroke_rounded_rect(0, 0, pw, ph, 0.0, bw.max(2.6), Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+        } else if pal.mecha {
+            cv.fill_chamfer(sc(12, scale) as f32, pal.bg, 248, border, bw.max(1.5));
+            let hz_h = sc(6, scale).max(5);
+            cv.draw_hazard_stripes(sc(8, scale), h - hz_h - 3, w - sc(40, scale), h - 3, sc(6, scale), pal.accent, 220);
+            cv.fill_rect(w - sc(38, scale), h - hz_h - 3, w - 4, h - 3, pal.accent2, 235);
+            cv.fill_rect(w - sc(32, scale), 2, w - 2, 4, pal.accent2, 255);
+        } else if pal.ghibli {
+            let rad = sc(14, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            cv.draw_aa_circle_fill(w as f32 - sc(30, scale) as f32, sc(26, scale) as f32, sc(16, scale) as f32, pal.accent, 22);
+            cv.draw_aa_circle_fill(w as f32 - sc(30, scale) as f32, sc(26, scale) as f32, 2.6 * scale, pal.accent, 190);
+            cv.draw_aa_circle_fill(sc(34, scale) as f32, h as f32 - sc(26, scale) as f32, sc(12, scale) as f32, pal.accent2, 22);
+            cv.draw_aa_circle_fill(sc(34, scale) as f32, h as f32 - sc(26, scale) as f32, 2.0 * scale, pal.accent2, 175);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.4), pal.border, pal.accent2, 225);
+            cv.stroke_rounded_rect(sc(5, scale), sc(5, scale), w - sc(5, scale), h - sc(5, scale), (rad - 4.0).max(4.0), 0.9, pal.accent, pal.border, 120);
+            let dc = sc(10, scale) as f32;
+            cv.draw_diamond(dc, dc, sc(3, scale) as f32, pal.accent, 220);
+            cv.draw_diamond(w as f32 - dc, dc, sc(3, scale) as f32, pal.accent, 220);
+            cv.draw_diamond(dc, h as f32 - dc, sc(3, scale) as f32, pal.accent2, 200);
+            cv.draw_diamond(w as f32 - dc, h as f32 - dc, sc(3, scale) as f32, pal.accent2, 200);
+        } else if pal.vapor {
+            let rad = sc(14, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            let sun_r = (h as f32 * 0.25).min(sc(28, scale) as f32);
+            cv.draw_vapor_sun(w as f32 - sun_r - sc(18, scale) as f32, sc(14, scale) as f32 + sun_r, sun_r);
+            // Soft twilight scrim so foreground digits and buttons stay crisp over the sun orb.
+            cv.fill_rounded_rect(0, 0, w, h, rad, Rgb::new(26, 12, 52), 82);
+            cv.draw_vapor_grid(h - sc(24, scale), h - 4, pal.accent2, 125);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent, pal.accent2, 240);
+        } else if pal.retro {
+            let rad = sc(6, scale) as f32;
+            cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 246);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw, border, border, 235);
+            cv.stroke_rounded_rect(
+                sc(4, scale),
+                sc(4, scale),
+                w - sc(4, scale),
+                h - sc(4, scale),
+                sc(4, scale) as f32,
+                1.0,
+                Rgb::new(82, 52, 24),
+                Rgb::new(82, 52, 24),
+                200,
+            );
+            cv.draw_scanlines(sc(4, scale).max(3), Rgb::new(34, 24, 14), 130);
+        } else {
+            // Obsidian
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 242);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw, border, border, 220);
+        }
+    }
+
+    fn render_clock_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let pal = self.palette_for_kind(WidgetKind::Clock);
+        let scale = self.eff_scale_for(WidgetKind::Clock);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(18, scale);
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let (time_s, hh, mm, date_s, day_name, sec) =
+            format_clock_full(self.cfg.clock_24h, self.cfg.clock_show_seconds);
+        let _ = self.ensure_fonts(WidgetKind::Clock);
+        let fonts = self.font_slots[WidgetKind::Clock.idx()].as_ref().unwrap();
+        let f = &fonts.fonts;
+        let sdc = self.scratch_dc;
+
+        unsafe {
+            if pal.mond {
+                // Authentic Rainmeter Mond editorial floating typography (no card box!)
+                let top_tag = if self.cfg.edit_mode {
+                    "DRAG CLOCK"
+                } else {
+                    day_name
+                };
+                cv.draw_alpha_text(
+                    sdc,
+                    f.hero,
+                    top_tag,
+                    mk_rect(sc(8, scale), sc(10, scale), w - sc(8, scale), sc(58, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(7, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &date_s,
+                    mk_rect(sc(8, scale), sc(58, scale), w - sc(8, scale), sc(78, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+                let line_y = sc(96, scale);
+                cv.fill_rect(sc(42, scale), line_y, sc(84, scale), line_y + 1, pal.accent, 140);
+                cv.fill_rect(w - sc(84, scale), line_y, w - sc(42, scale), line_y + 1, pal.accent, 140);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    &time_s,
+                    mk_rect(sc(86, scale), sc(82, scale), w - sc(86, scale), sc(110, scale)),
+                    pal.text,
+                    250,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+            } else if pal.minimal {
+                // Frameless Swiss typographic clock: giant hairline time + vertical stem + stacked date
+                let stem_x = w - sc(102, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &time_s,
+                    mk_rect(sc(10, scale), sc(8, scale), stem_x - sc(14, scale), h - sc(10, scale)),
+                    pal.text,
+                    255,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    true,
+                );
+                cv.fill_rounded_rect(
+                    stem_x,
+                    sc(20, scale),
+                    stem_x + sc(2, scale).max(2),
+                    h - sc(20, scale),
+                    1.0,
+                    pal.accent,
+                    235,
+                );
+                let right_l = stem_x + sc(12, scale);
+                let short_day = &day_name[..day_name.len().min(3)];
+                let parts: Vec<&str> = date_s.split(' ').collect();
+                let dm = if parts.len() >= 2 {
+                    format!("{} {}", parts[0], &parts[1][..parts[1].len().min(3)])
+                } else {
+                    date_s.clone()
+                };
+                let yr = parts.last().copied().unwrap_or("");
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    short_day,
+                    mk_rect(right_l, sc(20, scale), w - sc(8, scale), sc(38, scale)),
+                    pal.accent,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    &dm,
+                    mk_rect(right_l, sc(38, scale), w - sc(8, scale), sc(58, scale)),
+                    pal.text,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    yr,
+                    mk_rect(right_l, sc(58, scale), w - sc(8, scale), sc(76, scale)),
+                    pal.text_sec,
+                    215,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(1, scale),
+                    true,
+                );
+            } else if pal.robik {
+                // Robik split-poster layout: oversized HH / :MM stack left, vertical hairline, info + sunset pill right
+                let split_x = sc(142, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &hh,
+                    mk_rect(pad, sc(12, scale), split_x - sc(6, scale), sc(60, scale)),
+                    pal.text,
+                    255,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &format!(":{mm}"),
+                    mk_rect(pad, sc(60, scale), split_x - sc(6, scale), h - sc(12, scale)),
+                    pal.accent,
+                    255,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                // Vertical gradient hairline divider
+                let dy0 = sc(24, scale);
+                let dy1 = h - sc(20, scale);
+                for yy in dy0..dy1 {
+                    let t = (yy - dy0) as f32 / (dy1 - dy0).max(1) as f32;
+                    cv.fill_rect(split_x + sc(6, scale), yy, split_x + sc(8, scale), yy + 1, pal.accent3.mix(pal.accent2, t), 190);
+                }
+                let rx = split_x + sc(20, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    if self.cfg.edit_mode { "DRAG" } else { day_name },
+                    mk_rect(rx, sc(24, scale), w - pad, sc(46, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(1, scale),
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    &date_s,
+                    mk_rect(rx, sc(46, scale), w - pad, sc(68, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                let pill_w = sc(96, scale);
+                let pill_t = sc(76, scale);
+                let pill_b = sc(98, scale);
+                cv.fill_rounded_rect_grad(
+                    rx,
+                    pill_t,
+                    rx + pill_w,
+                    pill_b,
+                    sc(11, scale) as f32,
+                    pal.accent,
+                    pal.accent3,
+                    235,
+                    true,
+                );
+                let pill_txt = format!("{:02} SEC  ·  {}", sec, if self.cfg.clock_24h { "24H" } else { "12H" });
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &pill_txt,
+                    mk_rect(rx, pill_t, rx + pill_w, pill_b),
+                    Rgb::new(18, 12, 16),
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+            } else if pal.neon {
+                // Neon split deck: glowing circular AA seconds ring left, stacked HH / MM + date right
+                let ring_cx = sc(66, scale);
+                let ring_cy = h / 2;
+                let ring_d = sc(84, scale);
+                let sec_frac = sec as f32 / 59.0;
+                cv.draw_aa_ring(
+                    ring_cx,
+                    ring_cy,
+                    ring_d,
+                    (5.0 * scale).max(3.5),
+                    sec_frac,
+                    pal.track,
+                    190,
+                    pal.accent2,
+                    false,
+                );
+                cv.draw_aa_circle_stroke(
+                    ring_cx as f32,
+                    ring_cy as f32,
+                    ring_d as f32 * 0.5 - sc(10, scale) as f32,
+                    1.0,
+                    pal.accent,
+                    90,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_sm,
+                    &format!(":{sec:02}"),
+                    mk_rect(ring_cx - sc(32, scale), ring_cy - sc(16, scale), ring_cx + sc(32, scale), ring_cy + sc(6, scale)),
+                    pal.accent2,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &day_name[..day_name.len().min(3)],
+                    mk_rect(ring_cx - sc(30, scale), ring_cy + sc(6, scale), ring_cx + sc(30, scale), ring_cy + sc(22, scale)),
+                    pal.text_sec,
+                    220,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+
+                let rx = sc(126, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "DRAG WIDGET" } else { "LOCAL TIME" },
+                    mk_rect(rx, sc(16, scale), w - pad, sc(32, scale)),
+                    pal.accent3,
+                    240,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &format!("{hh}:{mm}"),
+                    mk_rect(rx, sc(28, scale), w - pad, sc(82, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    &date_s,
+                    mk_rect(rx, sc(84, scale), w - pad, h - sc(16, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+            } else if pal.chamfer && !pal.mecha {
+                // Cyber tactical HUD: top status strip + recessed display well + vertical 12-tick seconds tower
+                let bar_y = sc(28, scale);
+                cv.draw_aa_circle_fill(pad as f32 + 3.0, sc(16, scale) as f32, (2.8 * scale).max(2.0), pal.done, 255);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "HUD // DRAG" } else { "CLK // LOCAL" },
+                    mk_rect(pad + sc(10, scale), sc(8, scale), w - sc(80, scale), sc(24, scale)),
+                    pal.accent,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &format!("{:02}s", sec),
+                    mk_rect(w - sc(68, scale), sc(8, scale), w - pad, sc(24, scale)),
+                    pal.accent2,
+                    255,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.fill_rect(pad, bar_y, w - pad, bar_y + 1, pal.border, 150);
+
+                // Recessed readout box
+                let well_r = w - sc(38, scale);
+                cv.fill_rounded_rect(pad, sc(36, scale), well_r, sc(88, scale), 2.0, Rgb::new(4, 9, 16), 210);
+                cv.stroke_rounded_rect(pad, sc(36, scale), well_r, sc(88, scale), 2.0, 1.0, pal.border, pal.accent, 110);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &format!("{hh}:{mm}"),
+                    mk_rect(pad + sc(8, scale), sc(36, scale), well_r - sc(8, scale), sc(88, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+
+                // Vertical 12-segment seconds tower on right edge
+                let tw_l = w - sc(28, scale);
+                let tw_r = w - pad;
+                let segs = 12i32;
+                let lit = ((sec as f32 / 59.0) * segs as f32).round() as i32;
+                let seg_h = sc(3, scale).max(2);
+                let seg_gap = sc(2, scale).max(1);
+                let tower_bot = sc(88, scale);
+                for sg in 0..segs {
+                    let sy1 = tower_bot - sg * (seg_h + seg_gap);
+                    let sy0 = sy1 - seg_h;
+                    if sy0 < sc(35, scale) {
+                        break;
+                    }
+                    let c = if sg < lit {
+                        pal.accent.mix(pal.accent2, sg as f32 / segs as f32)
+                    } else {
+                        pal.track
+                    };
+                    cv.fill_rect(tw_l, sy0, tw_r, sy1, c, if sg < lit { 255 } else { 140 });
+                }
+
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &format!("// {}  {}", &day_name[..day_name.len().min(3)], date_s),
+                    mk_rect(pad, sc(92, scale), w - pad, h - sc(6, scale)),
+                    pal.text_sec,
+                    230,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+            } else if pal.sakura {
+                let seal_r = w - pad;
+                let seal_l = seal_r - sc(38, scale);
+                let seal_t = sc(22, scale);
+                let seal_b = sc(86, scale);
+                cv.fill_rounded_rect(seal_l, seal_t, seal_r, seal_b, sc(8, scale) as f32, pal.accent3, 235);
+                cv.stroke_rounded_rect(seal_l + 2, seal_t + 2, seal_r - 2, seal_b - 2, sc(6, scale) as f32, 1.0, pal.accent2, pal.accent2, 180);
+                cv.draw_alpha_text(sdc, f.time_md, weekday_jp(day_name), mk_rect(seal_l, seal_t + sc(2, scale), seal_r, seal_t + sc(42, scale)), Rgb::new(255, 248, 250), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, "曜", mk_rect(seal_l, seal_t + sc(40, scale), seal_r, seal_b - sc(4, scale)), pal.accent2, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "時刻 · LOCAL TIME" }, mk_rect(pad, sc(12, scale), seal_l - sc(8, scale), sc(28, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), seal_l - sc(8, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), seal_l - sc(6, scale), h - sc(16, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                let bt = h - sc(11, scale);
+                cv.fill_rounded_rect(pad, bt, w - pad, bt + 3, 1.5, pal.track, 200);
+                let fw = ((w - pad * 2) as f32 * (sec as f32 / 59.0)) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect_grad(pad, bt, pad + fw, bt + 3, 1.5, pal.accent3, pal.accent2, 255, true);
+                }
+            } else if pal.manga {
+                let pw = w - sc(5, scale).max(4);
+                let badge_r = sc(96, scale);
+                cv.fill_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "NOW!!" }, mk_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{:02}s", sec), mk_rect(pw - sc(64, scale), sc(12, scale), pw - sc(14, scale), sc(30, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(18, scale), sc(28, scale), pw - sc(14, scale), sc(82, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(sc(16, scale), sc(85, scale), pw - sc(14, scale), sc(87, scale), Rgb::new(16, 16, 20), 235);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  /  {date_s}"), mk_rect(sc(18, scale), sc(89, scale), pw - sc(14, scale), h - sc(12, scale)), pal.text_sec, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+            } else if pal.mecha {
+                let right_w = sc(78, scale);
+                let div_x = w - pad - right_w;
+                cv.fill_rect(pad, sc(11, scale), pad + sc(62, scale), sc(25, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "UNIT-01" }, mk_rect(pad, sc(11, scale), pad + sc(62, scale), sc(25, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, "ACTIVE // SYNC", mk_rect(pad + sc(70, scale), sc(11, scale), div_x - sc(4, scale), sc(25, scale)), pal.accent2, 240, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.time_lg, &format!("{hh}:{mm}"), mk_rect(pad, sc(29, scale), div_x - sc(6, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{}  ·  {date_s}", &day_name[..day_name.len().min(3)]), mk_rect(pad, sc(78, scale), div_x - sc(6, scale), h - sc(16, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+
+                cv.fill_rect(div_x, sc(14, scale), div_x + 1, h - sc(18, scale), pal.border, 150);
+                let rx = div_x + sc(8, scale);
+                cv.draw_alpha_text(sdc, f.badge, "SEC", mk_rect(rx, sc(18, scale), w - pad, sc(32, scale)), pal.text_muted, 230, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.time_md, &format!("{:02}", sec), mk_rect(rx, sc(30, scale), w - pad, sc(62, scale)), pal.accent2, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_segmented_bar(rx, sc(68, scale), w - pad, sc(76, scale), sec as f32 / 59.0, pal.accent, pal.track, 8);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(rx, sc(80, scale), w - pad, sc(96, scale)), pal.accent3, 240, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            } else if pal.ghibli {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { day_name }, mk_rect(pad, sc(14, scale), w - pad, sc(30, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(3, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - pad, sc(80, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let ly = sc(84, scale);
+                cv.fill_rect(sc(40, scale), ly, w / 2 - sc(10, scale), ly + 1, pal.border, 170);
+                cv.draw_diamond(w as f32 * 0.5, ly as f32 + 0.5, 3.0, pal.accent, 255);
+                cv.fill_rect(w / 2 + sc(10, scale), ly, w - sc(40, scale), ly + 1, pal.border, 170);
+                cv.draw_alpha_text(sdc, f.small, &date_s, mk_rect(pad, sc(88, scale), w - pad, h - sc(14, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            } else if pal.vapor {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG WIDGET" } else { "CITY POP // 時刻" }, mk_rect(pad, sc(12, scale), w - pad, sc(28, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - sc(74, scale), sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(74, scale), w - pad, sc(94, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+            } else if pal.retro {
+                // Retro amber CRT clock: inner phosphor screen well + centered > HH:MM:SS + corner rivets
+                let scr_l = sc(14, scale);
+                let scr_t = sc(24, scale);
+                let scr_r = w - sc(14, scale);
+                let scr_b = h - sc(26, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "[ DRAG.MODE ]" } else { "[ OXIDE.CRT-01 ]" },
+                    mk_rect(scr_l, sc(7, scale), scr_r, sc(22, scale)),
+                    pal.accent,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.clock_24h { "24H" } else { "12H" },
+                    mk_rect(scr_l, sc(7, scale), scr_r, sc(22, scale)),
+                    pal.text_muted,
+                    220,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.fill_rounded_rect(scr_l, scr_t, scr_r, scr_b, 4.0, Rgb::new(10, 7, 4), 220);
+                cv.stroke_rounded_rect(scr_l, scr_t, scr_r, scr_b, 4.0, 1.0, pal.border, pal.border, 160);
+                let mono_t = if self.cfg.clock_show_seconds {
+                    format!(">{time_s}")
+                } else {
+                    format!(">{hh}:{mm}:{sec:02}")
+                };
+                cv.draw_alpha_text(
+                    sdc,
+                    f.time_lg,
+                    &mono_t,
+                    mk_rect(scr_l + sc(4, scale), scr_t, scr_r - sc(4, scale), scr_b),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &format!("{}  {date_s}", &day_name[..day_name.len().min(3)]),
+                    mk_rect(scr_l, scr_b + sc(4, scale), scr_r, h - sc(8, scale)),
+                    pal.text_sec,
+                    230,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+            } else {
+                // Obsidian: clean rounded modern control card
+                let top_tag = if self.cfg.edit_mode {
+                    "DRAG TO MOVE"
+                } else {
+                    day_name
+                };
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    top_tag,
+                    mk_rect(pad, sc(10, scale), w - pad, sc(26, scale)),
+                    if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(1, scale),
+                    false,
+                );
+                cv.fill_rounded_rect(
+                    sc(8, scale),
+                    sc(34, scale),
+                    sc(11, scale),
+                    sc(64, scale),
+                    2.0,
+                    pal.accent,
+                    255,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.time_lg,
+                    &time_s,
+                    mk_rect(pad, sc(22, scale), w - pad, sc(70, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    &date_s,
+                    mk_rect(pad, sc(68, scale), w - pad, sc(86, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                let sec_frac = sec as f32 / 59.0;
+                let bl = pad;
+                let br = w - pad;
+                let bt = h - sc(12, scale);
+                let bb = h - sc(9, scale);
+                cv.fill_rounded_rect(bl, bt, br, bb, 2.0, pal.track, 210);
+                let fw = ((br - bl) as f32 * sec_frac) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect(bl, bt, bl + fw, bb, 2.0, pal.accent, 255);
+                }
+            }
+        }
+    }
+
+    fn render_sysmon_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let pal = self.palette_for_kind(WidgetKind::SysMon);
+        let scale = self.eff_scale_for(WidgetKind::SysMon);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(16, scale);
+        let cpu = self.cpu_pct;
+        let ram = self.ram_pct;
+        let ram_used = self.ram_used_gb;
+        let ram_total = self.ram_total_gb;
+        let drives = self.drives.clone();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::SysMon);
+        let f = &self.font_slots[WidgetKind::SysMon.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        unsafe {
+            if pal.mond {
+                // Editorial floating dual-column CPU | RAM with hairline divider + subtle storage strip below
+                let mid = w / 2;
+                cv.fill_rect(mid, sc(16, scale), mid + 1, sc(82, scale), pal.accent, 115);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    "CPU",
+                    mk_rect(0, sc(14, scale), mid, sc(30, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(3, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.time_md,
+                    &format!("{cpu}%"),
+                    mk_rect(0, sc(32, scale), mid, sc(68, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    true,
+                );
+                let ml = sc(24, scale);
+                let mr = mid - sc(18, scale);
+                cv.fill_rect(ml, sc(74, scale), mr, sc(76, scale), pal.track, 90);
+                let cw = ((mr - ml) as f32 * cpu as f32 / 100.0) as i32;
+                if cw > 1 {
+                    cv.fill_rect(ml, sc(74, scale), ml + cw, sc(76, scale), pal.accent, 240);
+                }
+
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    "RAM",
+                    mk_rect(mid, sc(14, scale), w, sc(30, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(3, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.time_md,
+                    &format!("{ram}%"),
+                    mk_rect(mid, sc(32, scale), w, sc(68, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    true,
+                );
+                let rl = mid + sc(18, scale);
+                let rr = w - sc(24, scale);
+                cv.fill_rect(rl, sc(74, scale), rr, sc(76, scale), pal.track, 90);
+                let rw = ((rr - rl) as f32 * ram as f32 / 100.0) as i32;
+                if rw > 1 {
+                    cv.fill_rect(rl, sc(74, scale), rl + rw, sc(76, scale), pal.accent, 240);
+                }
+
+                if !drives.is_empty() {
+                    cv.fill_rect(sc(24, scale), sc(92, scale), w - sc(24, scale), sc(93, scale), pal.accent, 75);
+                    for (i, d) in drives.iter().take(MAX_DISPLAY_DRIVES).enumerate() {
+                        let col = i % 2;
+                        let row = i / 2;
+                        let cl = if col == 0 { sc(24, scale) } else { mid + sc(12, scale) };
+                        let cr = if col == 0 { mid - sc(12, scale) } else { w - sc(24, scale) };
+                        let ry = sc(102, scale) + row as i32 * sc(24, scale);
+                        let label = format!("{}: {} FREE", d.letter, format_gb_short(d.free_gb));
+                        cv.draw_alpha_text(
+                            sdc,
+                            f.badge,
+                            &label,
+                            mk_rect(cl, ry, cr, ry + sc(14, scale)),
+                            pal.text_sec,
+                            235,
+                            DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            sc(1, scale),
+                            true,
+                        );
+                        cv.fill_rect(cl, ry + sc(18, scale), cr, ry + sc(20, scale), pal.track, 85);
+                        let dw = ((cr - cl) as f32 * d.pct as f32 / 100.0) as i32;
+                        if dw > 1 {
+                            cv.fill_rect(cl, ry + sc(18, scale), cl + dw, ry + sc(20, scale), pal.accent, 235);
+                        }
+                    }
+                }
+                return;
+            }
+
+            if pal.minimal {
+                // Frameless Swiss typographic hairline rows (no bulky circles!)
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "SYSTEM · DRAG" } else { "SYSTEM" },
+                    mk_rect(pad, sc(10, scale), w - pad, sc(26, scale)),
+                    pal.accent,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(3, scale),
+                    true,
+                );
+                let mut rows: Vec<(String, String, f32, Rgb)> = vec![
+                    ("CPU".to_string(), format!("{cpu}%"), cpu as f32 / 100.0, pal.accent),
+                    (
+                        "RAM".to_string(),
+                        format!("{ram_used:.1}/{ram_total:.0}G"),
+                        ram as f32 / 100.0,
+                        pal.accent2,
+                    ),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((
+                        format!("{}:", d.letter),
+                        format!("{}  ({}%)", format_drive_size(d.used_gb, d.total_gb), d.pct),
+                        d.pct as f32 / 100.0,
+                        if d.pct >= 88 { Rgb::new(251, 146, 60) } else { pal.accent3 },
+                    ));
+                }
+                let mut y = sc(34, scale);
+                let step = sc(26, scale);
+                for (name, val, frac, col) in rows {
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.small,
+                        &name,
+                        mk_rect(pad, y, pad + sc(50, scale), y + sc(16, scale)),
+                        pal.text,
+                        245,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        sc(1, scale),
+                        true,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.small,
+                        &val,
+                        mk_rect(pad + sc(50, scale), y, w - pad, y + sc(16, scale)),
+                        pal.text_sec,
+                        235,
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        true,
+                    );
+                    let ly = y + sc(20, scale);
+                    cv.fill_rect(pad, ly, w - pad, ly + 1, pal.track, 90);
+                    let fw = ((w - pad * 2) as f32 * frac.clamp(0.0, 1.0)) as i32;
+                    if fw > 1 {
+                        cv.fill_rect(pad, ly, pad + fw, ly + sc(2, scale).max(2), col, 240);
+                        cv.draw_aa_circle_fill((pad + fw) as f32, ly as f32 + 0.8, 2.2, col, 255);
+                    }
+                    y += step;
+                }
+                return;
+            }
+
+            if pal.robik {
+                // Robik signature vertical column equalizer meters: CPU | RAM | C: | D: ...
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "PERFORMANCE · DRAG" } else { "PERFORMANCE" },
+                    mk_rect(pad, sc(12, scale), w - pad, sc(26, scale)),
+                    pal.accent2,
+                    250,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+                let mut cols: Vec<(String, String, String, u32, Rgb, Rgb)> = vec![
+                    ("CPU".to_string(), format!("{cpu}%"), "LOAD".to_string(), cpu, pal.accent3, pal.accent2),
+                    ("RAM".to_string(), format!("{ram}%"), format!("{ram_used:.0}G"), ram, pal.accent, pal.accent2),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    cols.push((
+                        format!("{}:", d.letter),
+                        format!("{}%", d.pct),
+                        format_gb_short(d.free_gb),
+                        d.pct,
+                        if d.pct >= 88 { Rgb::new(255, 72, 92) } else { pal.accent2 },
+                        pal.accent,
+                    ));
+                }
+                let count = cols.len().max(1) as i32;
+                let avail_w = w - pad * 2;
+                let gap = sc(10, scale);
+                let col_w = ((avail_w - gap * (count - 1)) / count).max(sc(26, scale));
+                let bar_w = (col_w - sc(12, scale)).clamp(sc(14, scale), sc(24, scale));
+                let bar_t = sc(48, scale);
+                let bar_b = h - sc(40, scale);
+                let bar_h = (bar_b - bar_t).max(20);
+                for (i, (lbl, pct_s, sub_s, pct, c_top, c_bot)) in cols.into_iter().enumerate() {
+                    let cl = pad + i as i32 * (col_w + gap);
+                    let cr = cl + col_w;
+                    let bx = cl + (col_w - bar_w) / 2;
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &pct_s,
+                        mk_rect(cl - sc(4, scale), sc(30, scale), cr + sc(4, scale), sc(45, scale)),
+                        pal.text,
+                        255,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.fill_rounded_rect(bx, bar_t, bx + bar_w, bar_b, (bar_w as f32 * 0.4).min(8.0), pal.track, 185);
+                    let fill_h = ((bar_h as f32) * (pct.min(100) as f32 / 100.0)).round() as i32;
+                    if fill_h > 3 {
+                        cv.fill_rounded_rect_grad(
+                            bx,
+                            bar_b - fill_h,
+                            bx + bar_w,
+                            bar_b,
+                            (bar_w as f32 * 0.4).min(8.0),
+                            c_top,
+                            c_bot,
+                            250,
+                            false,
+                        );
+                    }
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &lbl,
+                        mk_rect(cl - sc(4, scale), h - sc(35, scale), cr + sc(4, scale), h - sc(21, scale)),
+                        pal.text,
+                        245,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &sub_s,
+                        mk_rect(cl - sc(6, scale), h - sc(21, scale), cr + sc(6, scale), h - sc(7, scale)),
+                        pal.text_muted,
+                        220,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                }
+                return;
+            }
+
+            if pal.chamfer && !pal.mecha {
+                // Cyber tactical HUD matrix: [CPU], [RAM], [C:\], [D:\] with segmented LED strips
+                cv.draw_aa_circle_fill(pad as f32 + 3.0, sc(16, scale) as f32, (2.6 * scale).max(2.0), pal.done, 255);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "HUD // DRAG" } else { "SYS // TELEMETRY" },
+                    mk_rect(pad + sc(10, scale), sc(8, scale), w - pad, sc(24, scale)),
+                    pal.accent,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.fill_rect(pad, sc(27, scale), w - pad, sc(28, scale), pal.border, 150);
+
+                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
+                    ("[CPU]".to_string(), format!("{cpu}%"), cpu, pal.accent),
+                    (
+                        "[RAM]".to_string(),
+                        format!("{ram_used:.1}/{ram_total:.0}G"),
+                        ram,
+                        pal.accent2,
+                    ),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((
+                        format!("[{}:\\]", d.letter),
+                        format_drive_size(d.used_gb, d.total_gb),
+                        d.pct,
+                        if d.pct >= 88 { pal.accent2 } else { pal.done },
+                    ));
+                }
+                let mut y = sc(35, scale);
+                let step = sc(28, scale);
+                for (tag, val, pct, col) in rows {
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &tag,
+                        mk_rect(pad, y, pad + sc(58, scale), y + sc(13, scale)),
+                        col,
+                        250,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &val,
+                        mk_rect(pad + sc(60, scale), y, w - pad, y + sc(13, scale)),
+                        pal.text,
+                        245,
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.draw_segmented_bar(pad, y + sc(15, scale), w - pad, y + sc(22, scale), pct as f32 / 100.0, col, pal.track, 20);
+                    y += step;
+                }
+                return;
+            }
+
+            if pal.sakura {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "性能 · DRAG" } else { "性能  //  SYSTEM" }, mk_rect(pad, sc(10, scale), w - pad, sc(24, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let d_ring = sc(62, scale);
+                let cy = sc(62, scale);
+                let left_cx = w / 4 + sc(10, scale);
+                let right_cx = (w * 3) / 4 - sc(10, scale);
+                for (cx, pct, lbl, col) in [
+                    (left_cx, cpu, "CPU".to_string(), pal.accent),
+                    (right_cx, ram, format!("RAM {ram_used:.0}/{ram_total:.0}G"), pal.accent2),
+                ] {
+                    cv.draw_aa_ring(cx, cy, d_ring, 5.2 * scale, pct as f32 / 100.0, pal.track, 210, col, false);
+                    cv.draw_alpha_text(sdc, f.body, &format!("{pct}%"), mk_rect(cx - d_ring / 2, cy - sc(10, scale), cx + d_ring / 2, cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(cx - sc(54, scale), cy + d_ring / 2 + sc(2, scale), cx + sc(54, scale), cy + d_ring / 2 + sc(16, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                }
+                if !drives.is_empty() {
+                    cv.fill_rect(pad, sc(120, scale), w - pad, sc(121, scale), pal.border, 120);
+                    let mut dy = sc(128, scale);
+                    for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                        cv.draw_alpha_text(sdc, f.badge, &format!("{}: STORAGE", d.letter), mk_rect(pad, dy, pad + sc(90, scale), dy + sc(13, scale)), pal.text, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.draw_alpha_text(sdc, f.badge, &format!("{}  ({} free)", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), mk_rect(pad + sc(86, scale), dy, w - pad, dy + sc(13, scale)), pal.text_sec, 235, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.fill_rounded_rect(pad, dy + sc(15, scale), w - pad, dy + sc(20, scale), 2.5, pal.track, 200);
+                        let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
+                        if fw > 2 {
+                            cv.fill_rounded_rect_grad(pad, dy + sc(15, scale), pad + fw, dy + sc(20, scale), 2.5, pal.accent3, pal.accent2, 250, true);
+                        }
+                        dy += sc(24, scale);
+                    }
+                }
+                return;
+            }
+
+            if pal.manga {
+                let pw = w - sc(5, scale).max(4);
+                cv.fill_rect(sc(14, scale), sc(10, scale), sc(126, scale), sc(28, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "STATUS!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(126, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
+                    ("CPU".to_string(), format!("{cpu}%"), cpu, pal.accent),
+                    ("RAM".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram, Rgb::new(20, 20, 24)),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((format!("{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct, if d.pct >= 85 { pal.accent } else { Rgb::new(20, 20, 24) }));
+                }
+                let mut y = sc(38, scale);
+                for (lbl, val, pct, col) in rows {
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(sc(16, scale), y, sc(68, scale), y + sc(14, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(sc(68, scale), y, pw - sc(14, scale), y + sc(14, scale)), pal.text_sec, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.fill_rect(sc(16, scale), y + sc(16, scale), pw - sc(14, scale), y + sc(24, scale), Rgb::new(230, 224, 212), 255);
+                    let fw = ((pw - sc(30, scale)) as f32 * pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rect(sc(16, scale), y + sc(16, scale), sc(16, scale) + fw, y + sc(24, scale), col, 255);
+                    }
+                    cv.stroke_rounded_rect(sc(16, scale), y + sc(16, scale), pw - sc(14, scale), y + sc(24, scale), 0.0, 1.4, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    y += sc(29, scale);
+                }
+                return;
+            }
+
+            if pal.mecha {
+                cv.fill_rect(pad, sc(10, scale), pad + sc(56, scale), sc(24, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "EVA-01" }, mk_rect(pad, sc(10, scale), pad + sc(56, scale), sc(24, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, "SYSTEM TELEMETRY", mk_rect(pad + sc(64, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
+                    ("CORE_CPU".to_string(), format!("{cpu}%"), cpu, pal.accent),
+                    ("MEM_POOL".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram, pal.accent2),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((format!("DRIVE_{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct, if d.pct >= 88 { pal.accent } else { pal.accent3 }));
+                }
+                let mut y = sc(34, scale);
+                for (tag, val, pct, col) in rows {
+                    cv.draw_alpha_text(sdc, f.badge, &tag, mk_rect(pad, y, pad + sc(84, scale), y + sc(13, scale)), col, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(pad + sc(84, scale), y, w - pad, y + sc(13, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_segmented_bar(pad, y + sc(15, scale), w - pad, y + sc(22, scale), pct as f32 / 100.0, col, pal.track, 18);
+                    y += sc(28, scale);
+                }
+                return;
+            }
+
+            if pal.ghibli {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { "HEARTH & DRIVES" }, mk_rect(pad, sc(12, scale), w - pad, sc(26, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let d_ring = sc(60, scale);
+                let cy = sc(64, scale);
+                let left_cx = w / 4 + sc(10, scale);
+                let right_cx = (w * 3) / 4 - sc(10, scale);
+                for (cx, pct, lbl, col) in [
+                    (left_cx, cpu, "CPU".to_string(), pal.accent),
+                    (right_cx, ram, format!("RAM {ram_used:.0}/{ram_total:.0}G"), pal.accent2),
+                ] {
+                    cv.draw_aa_ring(cx, cy, d_ring, 4.8 * scale, pct as f32 / 100.0, pal.track, 210, col, false);
+                    cv.draw_alpha_text(sdc, f.body, &format!("{pct}%"), mk_rect(cx - d_ring / 2, cy - sc(10, scale), cx + d_ring / 2, cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(cx - sc(54, scale), cy + d_ring / 2 + sc(2, scale), cx + sc(54, scale), cy + d_ring / 2 + sc(16, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                }
+                if !drives.is_empty() {
+                    cv.fill_rect(pad + sc(8, scale), sc(118, scale), w - pad - sc(8, scale), sc(119, scale), pal.border, 120);
+                    let mut dy = sc(126, scale);
+                    for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                        cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(pad, dy, pad + sc(28, scale), dy + sc(13, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.draw_alpha_text(sdc, f.badge, &format!("{}  ·  {} free", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), mk_rect(pad + sc(28, scale), dy, w - pad, dy + sc(13, scale)), pal.text_sec, 240, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.fill_rounded_rect(pad, dy + sc(15, scale), w - pad, dy + sc(19, scale), 2.0, pal.track, 210);
+                        let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
+                        if fw > 2 {
+                            cv.fill_rounded_rect_grad(pad, dy + sc(15, scale), pad + fw, dy + sc(19, scale), 2.0, pal.accent, pal.accent2, 245, true);
+                        }
+                        dy += sc(24, scale);
+                    }
+                }
+                return;
+            }
+
+            if pal.vapor {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "SYS // VAPORWAVE" }, mk_rect(pad, sc(11, scale), w - pad, sc(25, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let mut rows: Vec<(String, String, u32)> = vec![
+                    ("CPU".to_string(), format!("{cpu}%"), cpu),
+                    ("RAM".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((format!("{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct));
+                }
+                let mut y = sc(34, scale);
+                for (lbl, val, pct) in rows {
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(pad, y, pad + sc(52, scale), y + sc(13, scale)), pal.text, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(pad + sc(52, scale), y, w - pad, y + sc(13, scale)), pal.accent3, 250, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    cv.fill_rounded_rect(pad, y + sc(15, scale), w - pad, y + sc(21, scale), 3.0, pal.track, 195);
+                    let fw = ((w - pad * 2) as f32 * pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(pad, y + sc(15, scale), pad + fw, y + sc(21, scale), 3.0, pal.accent, pal.accent2, 250, true);
+                    }
+                    y += sc(28, scale);
+                }
+                return;
+            }
+
+            if pal.retro {
+                // Retro amber CRT htop-style terminal inside recessed phosphor screen well
+                let scr_l = sc(12, scale);
+                let scr_t = sc(24, scale);
+                let scr_r = w - sc(12, scale);
+                let scr_b = h - sc(12, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "[ DRAG.MODE ]" } else { "[ SYS.MONITOR ]" },
+                    mk_rect(scr_l, sc(7, scale), scr_r, sc(22, scale)),
+                    pal.accent,
+                    250,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.fill_rounded_rect(scr_l, scr_t, scr_r, scr_b, 4.0, Rgb::new(10, 7, 4), 222);
+                cv.stroke_rounded_rect(scr_l, scr_t, scr_r, scr_b, 4.0, 1.0, pal.border, pal.border, 155);
+
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    "RES METER",
+                    mk_rect(scr_l + sc(8, scale), scr_t + sc(5, scale), scr_r - sc(70, scale), scr_t + sc(19, scale)),
+                    pal.text_muted,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    "USE",
+                    mk_rect(scr_r - sc(70, scale), scr_t + sc(5, scale), scr_r - sc(8, scale), scr_t + sc(19, scale)),
+                    pal.text_muted,
+                    235,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                let mut rows: Vec<(String, u32, String, Rgb)> = vec![
+                    ("CPU".to_string(), cpu, format!("{cpu:>3}%"), pal.accent),
+                    ("MEM".to_string(), ram, format!("{ram_used:.0}/{ram_total:.0}G"), pal.accent2),
+                ];
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    rows.push((
+                        format!("{}:\\", d.letter),
+                        d.pct,
+                        format_drive_size(d.used_gb, d.total_gb),
+                        if d.pct >= 88 { pal.accent2 } else { pal.text },
+                    ));
+                }
+                let mut y = scr_t + sc(22, scale);
+                let step = sc(21, scale);
+                for (name, pct, val, col) in rows {
+                    let bar = format_ascii_bar(pct, 10);
+                    let line = format!("{name:<3} {bar} {val:>9}");
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &line,
+                        mk_rect(scr_l + sc(8, scale), y, scr_r - sc(6, scale), y + sc(17, scale)),
+                        col,
+                        250,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    y += step;
+                }
+                return;
+            }
+
+            if pal.neon {
+                // Neon triple-arc deck (CPU, RAM, primary drive) + bottom drive pill chips
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "SYSTEM · DRAG" } else { "SYSTEM DECK" },
+                    mk_rect(pad, sc(10, scale), w - pad, sc(24, scale)),
+                    pal.accent3,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+                let d_ring = sc(60, scale);
+                let cy = sc(66, scale);
+                let primary_drive = drives.first();
+                let ring_count = if primary_drive.is_some() { 3 } else { 2 };
+                let avail_w = w - pad * 2;
+                let cell_w = avail_w / ring_count;
+                let mut gauges = vec![
+                    ("CPU".to_string(), cpu, pal.accent),
+                    ("RAM".to_string(), ram, pal.accent2),
+                ];
+                if let Some(pd) = primary_drive {
+                    gauges.push((format!("{}: DSK", pd.letter), pd.pct, pal.accent3));
+                }
+                for (i, (lbl, pct, col)) in gauges.into_iter().enumerate() {
+                    let cx = pad + cell_w * i as i32 + cell_w / 2;
+                    cv.draw_aa_ring(cx, cy, d_ring, 4.8 * scale, pct as f32 / 100.0, pal.track, 195, col, false);
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.body,
+                        &format!("{pct}%"),
+                        mk_rect(cx - d_ring / 2, cy - sc(10, scale), cx + d_ring / 2, cy + sc(10, scale)),
+                        pal.text,
+                        255,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &lbl,
+                        mk_rect(cx - cell_w / 2, cy + d_ring / 2 + sc(2, scale), cx + cell_w / 2, cy + d_ring / 2 + sc(16, scale)),
+                        pal.text_sec,
+                        235,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                }
+                if !drives.is_empty() {
+                    let pill_t = h - sc(30, scale);
+                    let pill_b = h - sc(11, scale);
+                    let show_n = drives.len().min(3) as i32;
+                    let pgap = sc(6, scale);
+                    let pw = (w - pad * 2 - pgap * (show_n - 1)) / show_n;
+                    for (i, d) in drives.iter().take(3).enumerate() {
+                        let pl = pad + i as i32 * (pw + pgap);
+                        cv.fill_rounded_rect(pl, pill_t, pl + pw, pill_b, sc(8, scale) as f32, pal.surface, 225);
+                        cv.stroke_rounded_rect(pl, pill_t, pl + pw, pill_b, sc(8, scale) as f32, 1.0, pal.border, pal.accent2, 120);
+                        cv.draw_alpha_text(
+                            sdc,
+                            f.badge,
+                            &format!("{}: {} free", d.letter, format_gb_short(d.free_gb)),
+                            mk_rect(pl + sc(2, scale), pill_t, pl + pw - sc(2, scale), pill_b),
+                            pal.text_sec,
+                            245,
+                            DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            0,
+                            false,
+                        );
+                    }
+                }
+                return;
+            }
+
+            // Obsidian: clean modern control card — dual rings on top + sleek storage list below
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                if self.cfg.edit_mode { "SYSTEM · DRAG" } else { "SYSTEM" },
+                mk_rect(pad, sc(10, scale), w - pad, sc(24, scale)),
+                if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
+                245,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                sc(1, scale),
+                false,
+            );
+            let d_ring = sc(64, scale);
+            let cy = sc(64, scale);
+            let left_cx = w / 4 + sc(8, scale);
+            let right_cx = (w * 3) / 4 - sc(8, scale);
+
+            cv.draw_aa_ring(left_cx, cy, d_ring, 5.5 * scale, cpu as f32 / 100.0, pal.track, 220, pal.accent, false);
+            cv.draw_alpha_text(
+                sdc,
+                f.body,
+                &format!("{cpu}%"),
+                mk_rect(left_cx - d_ring / 2, cy - sc(10, scale), left_cx + d_ring / 2, cy + sc(10, scale)),
+                pal.text,
+                255,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                false,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                "CPU",
+                mk_rect(left_cx - d_ring / 2, cy + d_ring / 2 + sc(2, scale), left_cx + d_ring / 2, cy + d_ring / 2 + sc(18, scale)),
+                pal.text_sec,
+                240,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                false,
+            );
+
+            cv.draw_aa_ring(right_cx, cy, d_ring, 5.5 * scale, ram as f32 / 100.0, pal.track, 220, pal.accent2, false);
+            cv.draw_alpha_text(
+                sdc,
+                f.body,
+                &format!("{ram}%"),
+                mk_rect(right_cx - d_ring / 2, cy - sc(10, scale), right_cx + d_ring / 2, cy + sc(10, scale)),
+                pal.text,
+                255,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                false,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                &format!("RAM {ram_used:.0}/{ram_total:.0}G"),
+                mk_rect(right_cx - sc(56, scale), cy + d_ring / 2 + sc(2, scale), right_cx + sc(56, scale), cy + d_ring / 2 + sc(18, scale)),
+                pal.text_sec,
+                240,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                false,
+            );
+
+            if !drives.is_empty() {
+                cv.fill_rect(pad, sc(122, scale), w - pad, sc(123, scale), pal.border, 160);
+                let mut dy = sc(130, scale);
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    let col = if d.pct >= 88 { Rgb::new(251, 146, 60) } else { pal.accent2 };
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &format!("{}:", d.letter),
+                        mk_rect(pad, dy, pad + sc(28, scale), dy + sc(13, scale)),
+                        pal.text,
+                        245,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &format!("{}  ·  {} free", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)),
+                        mk_rect(pad + sc(28, scale), dy, w - pad, dy + sc(13, scale)),
+                        pal.text_sec,
+                        230,
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    cv.fill_rounded_rect(pad, dy + sc(17, scale), w - pad, dy + sc(22, scale), 2.5, pal.track, 210);
+                    let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect(pad, dy + sc(17, scale), pad + fw, dy + sc(22, scale), 2.5, col, 245);
+                    }
+                    dy += sc(27, scale);
+                }
+            }
+        }
+    }
+
+    fn render_media_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let style = self.style_for(WidgetKind::Media);
+        let pal = self.palette_for_kind(WidgetKind::Media);
+        let scale = self.eff_scale_for(WidgetKind::Media);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(16, scale);
+        let snap = self.media.clone();
+        self.media_hits.clear();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Media);
+        let f = &self.font_slots[WidgetKind::Media.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        let title = if snap.has_session {
+            snap.title.as_str()
+        } else {
+            "Nothing playing"
+        };
+        let sub = if snap.has_session {
+            if snap.artist.is_empty() {
+                snap.source_app.as_str()
+            } else {
+                snap.artist.as_str()
+            }
+        } else {
+            "Spotify · Chrome · YouTube"
+        };
+        let prog = progress_fraction(snap.position_secs, snap.duration_secs);
+        let time_txt = if snap.has_session && snap.duration_secs > 0 {
+            format!("{} / {}", format_mm_ss(snap.position_secs), format_mm_ss(snap.duration_secs))
+        } else if snap.has_session {
+            snap.source_app.clone()
+        } else {
+            "IDLE".to_string()
+        };
+
+        unsafe {
+            let tag = if self.cfg.edit_mode {
+                "DRAG MEDIA"
+            } else if pal.mond {
+                if snap.has_session {
+                    "NOW PLAYING"
+                } else {
+                    "MEDIA IDLE"
+                }
+            } else if style == WidgetStyle::Cyber {
+                "AUDIO // STREAM"
+            } else if style == WidgetStyle::Retro {
+                "[ DECK.01 ]"
+            } else if snap.has_session {
+                &snap.source_app
+            } else {
+                "MEDIA"
+            };
+
+            if pal.mond {
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    tag,
+                    mk_rect(pad, sc(6, scale), w - pad, sc(22, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(3, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    title,
+                    mk_rect(pad, sc(22, scale), w - pad, sc(44, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(pad, sc(43, scale), w - pad, sc(61, scale)),
+                    pal.text_sec,
+                    230,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    true,
+                );
+                // Translucent pill ensures alpha > 0 so clicks land reliably on frameless skin.
+                let pill_w = sc(120, scale);
+                let pill_l = (w - pill_w) / 2;
+                let pill_t = sc(65, scale);
+                let pill_b = sc(95, scale);
+                cv.fill_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(15, scale) as f32, Rgb::new(14, 18, 26), 115);
+                cv.stroke_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(15, scale) as f32, 1.0, pal.border, pal.border, 90);
+
+                let bw = pill_w / 3;
+                for (i, cmd) in [
+                    MediaCommand::Previous,
+                    MediaCommand::TogglePlayPause,
+                    MediaCommand::Next,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = mk_rect(pill_l + i as i32 * bw, pill_t, pill_l + (i as i32 + 1) * bw, pill_b);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, pal.text);
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                let bar_y = h - sc(11, scale);
+                cv.fill_rect(sc(28, scale), bar_y, w - sc(28, scale), bar_y + 2, pal.track, 95);
+                let pw = ((w - sc(56, scale)) as f32 * prog) as i32;
+                if pw > 1 {
+                    cv.fill_rect(sc(28, scale), bar_y, sc(28, scale) + pw, bar_y + 2, pal.accent, 255);
+                }
+                return;
+            }
+
+            if pal.minimal {
+                // Frameless Swiss media strip: left accent stem, light text, unboxed glyphs, hairline scrubber
+                cv.fill_rounded_rect(
+                    sc(12, scale),
+                    sc(16, scale),
+                    sc(14, scale),
+                    h - sc(22, scale),
+                    1.0,
+                    pal.accent,
+                    230,
+                );
+                let ctrl_w = sc(84, scale);
+                let txt_l = sc(24, scale);
+                let txt_r = w - pad - ctrl_w;
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "MEDIA · DRAG" } else if snap.has_session { &snap.source_app } else { "MEDIA" },
+                    mk_rect(txt_l, sc(12, scale), txt_r, sc(26, scale)),
+                    pal.accent,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    title,
+                    mk_rect(txt_l, sc(27, scale), txt_r, sc(50, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(txt_l, sc(49, scale), txt_r, sc(68, scale)),
+                    pal.text_sec,
+                    225,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    true,
+                );
+                let cx0 = w - pad - ctrl_w + sc(4, scale);
+                let bw = sc(26, scale);
+                for (i, cmd) in [
+                    MediaCommand::Previous,
+                    MediaCommand::TogglePlayPause,
+                    MediaCommand::Next,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = mk_rect(cx0 + i as i32 * bw, sc(26, scale), cx0 + (i as i32 + 1) * bw, sc(58, scale));
+                    // Subtle low-alpha hit pad so clicks register reliably on frameless layered window.
+                    cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, sc(12, scale) as f32, Rgb::new(14, 16, 22), 70);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { pal.accent } else { pal.text });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                let by = h - sc(13, scale);
+                cv.fill_rect(txt_l, by, w - pad, by + 1, pal.track, 90);
+                let pw = ((w - pad - txt_l) as f32 * prog) as i32;
+                if pw > 1 {
+                    cv.fill_rect(txt_l, by, txt_l + pw, by + 2, pal.accent, 245);
+                    cv.draw_aa_circle_fill((txt_l + pw) as f32, by as f32 + 0.8, 2.2, pal.accent, 255);
+                }
+                return;
+            }
+
+            if pal.robik {
+                // Robik deck: vinyl/disc emblem on left + info, sunset bar & pill transport dock on right
+                let disc_cx = sc(52, scale) as f32;
+                let disc_cy = h as f32 * 0.5 + sc(2, scale) as f32;
+                let disc_r = sc(34, scale) as f32;
+                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r, Rgb::new(18, 12, 18), 240);
+                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r, 1.8, pal.accent3, 210);
+                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.72, 1.0, pal.track, 190);
+                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.48, 1.0, pal.accent2, 110);
+                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.24, pal.accent, 255);
+                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.08, pal.bg, 255);
+
+                let rx = sc(98, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "DRAG" } else if snap.has_session { &snap.source_app } else { "NOW PLAYING" },
+                    mk_rect(rx, sc(14, scale), w - sc(90, scale), sc(28, scale)),
+                    pal.accent2,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(1, scale),
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &time_txt,
+                    mk_rect(w - sc(96, scale), sc(14, scale), w - pad, sc(28, scale)),
+                    pal.text_muted,
+                    235,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    title,
+                    mk_rect(rx, sc(28, scale), w - pad, sc(50, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(rx, sc(48, scale), w - pad, sc(66, scale)),
+                    pal.text_sec,
+                    230,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                // Sunset progress bar
+                let bt = sc(72, scale);
+                let bb = sc(76, scale);
+                cv.fill_rounded_rect(rx, bt, w - pad, bb, 2.0, pal.track, 215);
+                let pw = ((w - pad - rx) as f32 * prog) as i32;
+                if pw > 2 {
+                    cv.fill_rounded_rect_grad(rx, bt, rx + pw, bb, 2.0, pal.accent3, pal.accent2, 255, true);
+                }
+                // Bottom pill transport dock
+                let pill_w = sc(124, scale);
+                let pill_t = sc(84, scale);
+                let pill_b = sc(108, scale);
+                let pill_l = rx;
+                cv.fill_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(12, scale) as f32, pal.surface, 235);
+                cv.stroke_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(12, scale) as f32, 1.0, pal.border, pal.accent, 140);
+                let bw = pill_w / 3;
+                for (i, cmd) in [
+                    MediaCommand::Previous,
+                    MediaCommand::TogglePlayPause,
+                    MediaCommand::Next,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let br = mk_rect(pill_l + i as i32 * bw, pill_t, pill_l + (i as i32 + 1) * bw, pill_b);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { pal.accent } else { pal.text });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                return;
+            }
+
+            if pal.neon {
+                // Neon media deck: text left + circular progress-ring Play/Pause button flanked by Prev/Next
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "MEDIA · DRAG" } else if snap.has_session { &snap.source_app } else { "NOW PLAYING" },
+                    mk_rect(pad, sc(12, scale), w - sc(136, scale), sc(28, scale)),
+                    pal.accent3,
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+                let txt_r = w - sc(142, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    title,
+                    mk_rect(pad, sc(34, scale), txt_r, sc(58, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(pad, sc(58, scale), txt_r, sc(78, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &time_txt,
+                    mk_rect(pad, sc(84, scale), txt_r, h - sc(14, scale)),
+                    pal.accent2,
+                    230,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+
+                let play_cx = w - sc(68, scale);
+                let play_cy = h / 2;
+                let ring_d = sc(58, scale);
+                cv.draw_aa_ring(play_cx, play_cy, ring_d, 4.0 * scale, prog, pal.track, 195, pal.accent2, false);
+                cv.draw_aa_circle_fill(play_cx as f32, play_cy as f32, sc(20, scale) as f32, pal.accent, 235);
+                let play_r = mk_rect(play_cx - sc(20, scale), play_cy - sc(20, scale), play_cx + sc(20, scale), play_cy + sc(20, scale));
+                cv.draw_media_glyph(play_r, MediaCommand::TogglePlayPause, snap.is_playing, Rgb::new(250, 252, 255));
+
+                let prev_r = mk_rect(play_cx - sc(58, scale), play_cy - sc(16, scale), play_cx - sc(32, scale), play_cy + sc(16, scale));
+                let next_r = mk_rect(play_cx + sc(32, scale), play_cy - sc(16, scale), play_cx + sc(58, scale), play_cy + sc(16, scale));
+                cv.draw_media_glyph(prev_r, MediaCommand::Previous, snap.is_playing, pal.text);
+                cv.draw_media_glyph(next_r, MediaCommand::Next, snap.is_playing, pal.text);
+                if !self.cfg.edit_mode {
+                    self.media_hits.push(MediaHit { rect: prev_r, cmd: MediaCommand::Previous });
+                    self.media_hits.push(MediaHit { rect: play_r, cmd: MediaCommand::TogglePlayPause });
+                    self.media_hits.push(MediaHit { rect: next_r, cmd: MediaCommand::Next });
+                }
+                return;
+            }
+
+            if pal.sakura || pal.ghibli || pal.vapor {
+                let top_lbl = if self.cfg.edit_mode {
+                    "DRAG MEDIA"
+                } else if pal.sakura {
+                    "音楽  //  NOW PLAYING"
+                } else if pal.ghibli {
+                    "MELODY"
+                } else {
+                    "CITY POP // AUDIO"
+                };
+                cv.draw_alpha_text(sdc, f.badge, top_lbl, mk_rect(pad, sc(12, scale), w - sc(134, scale), sc(26, scale)), if pal.vapor { pal.accent2 } else { pal.accent }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let txt_r = w - sc(138, scale);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(pad, sc(32, scale), txt_r, sc(56, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(pad, sc(56, scale), txt_r, sc(76, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(pad, sc(82, scale), txt_r, h - sc(14, scale)), pal.accent3, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                let play_cx = w - sc(68, scale);
+                let play_cy = h / 2;
+                let ring_d = sc(58, scale);
+                cv.draw_aa_ring(play_cx, play_cy, ring_d, 4.0 * scale, prog, pal.track, 200, pal.accent2, false);
+                cv.draw_aa_circle_fill(play_cx as f32, play_cy as f32, sc(20, scale) as f32, pal.accent, 240);
+                let play_r = mk_rect(play_cx - sc(20, scale), play_cy - sc(20, scale), play_cx + sc(20, scale), play_cy + sc(20, scale));
+                let glyph_fg = if pal.accent.luminance() > 145.0 { Rgb::new(22, 16, 20) } else { Rgb::new(250, 252, 255) };
+                cv.draw_media_glyph(play_r, MediaCommand::TogglePlayPause, snap.is_playing, glyph_fg);
+                let prev_r = mk_rect(play_cx - sc(58, scale), play_cy - sc(16, scale), play_cx - sc(32, scale), play_cy + sc(16, scale));
+                let next_r = mk_rect(play_cx + sc(32, scale), play_cy - sc(16, scale), play_cx + sc(58, scale), play_cy + sc(16, scale));
+                cv.draw_media_glyph(prev_r, MediaCommand::Previous, snap.is_playing, pal.text);
+                cv.draw_media_glyph(next_r, MediaCommand::Next, snap.is_playing, pal.text);
+                if !self.cfg.edit_mode {
+                    self.media_hits.push(MediaHit { rect: prev_r, cmd: MediaCommand::Previous });
+                    self.media_hits.push(MediaHit { rect: play_r, cmd: MediaCommand::TogglePlayPause });
+                    self.media_hits.push(MediaHit { rect: next_r, cmd: MediaCommand::Next });
+                }
+                return;
+            }
+
+            if pal.manga {
+                let pw = w - sc(5, scale).max(4);
+                cv.fill_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "BGM!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(pw - sc(108, scale), sc(10, scale), pw - sc(14, scale), sc(28, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                let ctrl_w = sc(104, scale);
+                let txt_r = pw - sc(16, scale) - ctrl_w - sc(8, scale);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(sc(16, scale), sc(36, scale), txt_r, sc(60, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(sc(16, scale), sc(60, scale), txt_r, sc(80, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+
+                let cx0 = pw - sc(14, scale) - ctrl_w;
+                let bt = sc(42, scale);
+                let bb = sc(76, scale);
+                let bw = sc(30, scale);
+                for (i, cmd) in [MediaCommand::Previous, MediaCommand::TogglePlayPause, MediaCommand::Next].into_iter().enumerate() {
+                    let bl = cx0 + i as i32 * (bw + sc(6, scale));
+                    let br = mk_rect(bl, bt, bl + bw, bb);
+                    cv.fill_rect(br.left, br.top, br.right, br.bottom, if i == 1 { pal.accent } else { Rgb::new(255, 253, 248) }, 255);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { Rgb::new(255, 252, 246) } else { Rgb::new(14, 14, 18) });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                let bar_t = h - sc(26, scale);
+                let bar_b = h - sc(17, scale);
+                cv.fill_rect(sc(16, scale), bar_t, pw - sc(14, scale), bar_b, Rgb::new(228, 222, 208), 255);
+                let fw = ((pw - sc(30, scale)) as f32 * prog) as i32;
+                if fw > 2 {
+                    cv.fill_rect(sc(16, scale), bar_t, sc(16, scale) + fw, bar_b, pal.accent, 255);
+                }
+                cv.stroke_rounded_rect(sc(16, scale), bar_t, pw - sc(14, scale), bar_b, 0.0, 1.4, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                return;
+            }
+
+            if pal.mecha {
+                cv.fill_rect(pad, sc(10, scale), pad + sc(62, scale), sc(24, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "AUDIO" }, mk_rect(pad, sc(10, scale), pad + sc(62, scale), sc(24, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(w - sc(110, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let ctrl_w = sc(102, scale);
+                let txt_r = w - pad - ctrl_w - sc(8, scale);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(pad, sc(36, scale), txt_r, sc(58, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(pad, sc(58, scale), txt_r, sc(78, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                let cx0 = w - pad - ctrl_w;
+                let bt = sc(40, scale);
+                let bb = sc(74, scale);
+                let bw = sc(30, scale);
+                for (i, cmd) in [MediaCommand::Previous, MediaCommand::TogglePlayPause, MediaCommand::Next].into_iter().enumerate() {
+                    let bl = cx0 + i as i32 * (bw + sc(6, scale));
+                    let br = mk_rect(bl, bt, bl + bw, bb);
+                    cv.fill_rect(br.left, br.top, br.right, br.bottom, if i == 1 { pal.accent } else { pal.surface }, 245);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 0.0, 1.0, if i == 1 { pal.accent } else { pal.border }, pal.accent2, 210);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { Rgb::new(12, 12, 14) } else { pal.text });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                cv.draw_segmented_bar(pad, h - sc(26, scale), w - pad, h - sc(18, scale), prog, pal.accent2, pal.track, 24);
+                return;
+            }
+
+            if pal.retro {
+                // Retro amber CRT cassette deck: twin micro reels + recessed track display + bottom keycaps
+                let scr_l = sc(14, scale);
+                let scr_r = w - sc(14, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    tag,
+                    mk_rect(scr_l, sc(7, scale), w - sc(110, scale), sc(22, scale)),
+                    pal.accent,
+                    250,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &time_txt,
+                    mk_rect(w - sc(110, scale), sc(7, scale), scr_r, sc(22, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                let well_t = sc(24, scale);
+                let well_b = sc(74, scale);
+                cv.fill_rounded_rect(scr_l, well_t, scr_r, well_b, 4.0, Rgb::new(10, 7, 4), 225);
+                cv.stroke_rounded_rect(scr_l, well_t, scr_r, well_b, 4.0, 1.0, pal.border, pal.border, 160);
+                // Twin mini cassette reels
+                for rx in [scr_l + sc(22, scale), scr_l + sc(50, scale)] {
+                    let ry = (well_t + well_b) / 2;
+                    cv.draw_aa_circle_stroke(rx as f32, ry as f32, sc(9, scale) as f32, 1.5, pal.accent, 230);
+                    cv.draw_aa_circle_fill(rx as f32, ry as f32, sc(3, scale) as f32, pal.accent2, 235);
+                }
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    &format!(">{title}"),
+                    mk_rect(scr_l + sc(70, scale), well_t + sc(4, scale), scr_r - sc(8, scale), well_t + sc(26, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(scr_l + sc(70, scale), well_t + sc(26, scale), scr_r - sc(8, scale), well_b - sc(4, scale)),
+                    pal.text_sec,
+                    230,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_segmented_bar(scr_l, sc(80, scale), scr_r, sc(86, scale), prog, pal.accent, pal.track, 24);
+                // Bottom tactile keycap buttons
+                let btn_t = sc(92, scale);
+                let btn_b = h - sc(10, scale);
+                let gap = sc(8, scale);
+                let bw = (scr_r - scr_l - gap * 2) / 3;
+                for (i, (cmd, lbl)) in [
+                    (MediaCommand::Previous, "[|<] PREV"),
+                    (MediaCommand::TogglePlayPause, if snap.is_playing { "[||] PAUSE" } else { "[ >] PLAY" }),
+                    (MediaCommand::Next, "NEXT [>|]"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bl = scr_l + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, if i == 1 { pal.accent } else { pal.surface }, 240);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, 1.0, pal.border, pal.border, 190);
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        lbl,
+                        br,
+                        if i == 1 { Rgb::new(18, 12, 6) } else { pal.text },
+                        255,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                return;
+            }
+
+            if pal.chamfer {
+                // Cyber HUD media deck: header strip + recessed track well + sharp square transport pads
+                cv.draw_aa_circle_fill(pad as f32 + 3.0, sc(16, scale) as f32, (2.6 * scale).max(2.0), if snap.is_playing { pal.done } else { pal.accent2 }, 255);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    tag,
+                    mk_rect(pad + sc(10, scale), sc(8, scale), w - sc(104, scale), sc(24, scale)),
+                    pal.accent,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &time_txt,
+                    mk_rect(w - sc(108, scale), sc(8, scale), w - pad, sc(24, scale)),
+                    pal.accent2,
+                    245,
+                    DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.fill_rect(pad, sc(27, scale), w - pad, sc(28, scale), pal.border, 150);
+
+                let ctrl_w = sc(102, scale);
+                let well_r = w - pad - ctrl_w - sc(8, scale);
+                cv.fill_rounded_rect(pad, sc(35, scale), well_r, sc(84, scale), 2.0, Rgb::new(4, 9, 16), 215);
+                cv.stroke_rounded_rect(pad, sc(35, scale), well_r, sc(84, scale), 2.0, 1.0, pal.border, pal.accent, 110);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.title,
+                    title,
+                    mk_rect(pad + sc(8, scale), sc(40, scale), well_r - sc(8, scale), sc(61, scale)),
+                    pal.text,
+                    255,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    sub,
+                    mk_rect(pad + sc(8, scale), sc(61, scale), well_r - sc(8, scale), sc(79, scale)),
+                    pal.text_sec,
+                    235,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    false,
+                );
+
+                let cx_start = w - pad - ctrl_w;
+                let btn_y = sc(42, scale);
+                let btn_h = sc(34, scale);
+                let btn_w = sc(30, scale);
+                let gap = sc(6, scale);
+                for (i, cmd) in [
+                    MediaCommand::Previous,
+                    MediaCommand::TogglePlayPause,
+                    MediaCommand::Next,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bl = cx_start + i as i32 * (btn_w + gap);
+                    let br = mk_rect(bl, btn_y, bl + btn_w, btn_y + btn_h);
+                    cv.fill_rect(br.left, br.top, br.right, br.bottom, if i == 1 { pal.accent } else { pal.surface }, 245);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 0.0, 1.0, if i == 1 { pal.accent } else { pal.border }, pal.accent2, 200);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { Rgb::new(8, 12, 18) } else { pal.text });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                cv.draw_segmented_bar(pad, h - sc(20, scale), w - pad, h - sc(13, scale), prog, pal.accent, pal.track, 24);
+                return;
+            }
+
+            // Obsidian: clean modern control card
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                tag,
+                mk_rect(pad, sc(10, scale), w - sc(96, scale), sc(26, scale)),
+                if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
+                245,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                pal.frameless,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                &time_txt,
+                mk_rect(w - sc(104, scale), sc(10, scale), w - pad, sc(26, scale)),
+                pal.text_muted,
+                235,
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                pal.frameless,
+            );
+
+            // Track title & artist on left; transport buttons on right
+            let ctrl_w = sc(96, scale);
+            let txt_r = w - pad - ctrl_w - sc(8, scale);
+            cv.draw_alpha_text(
+                sdc,
+                f.title,
+                title,
+                mk_rect(pad, sc(32, scale), txt_r, sc(56, scale)),
+                pal.text,
+                255,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                0,
+                pal.frameless,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.small,
+                sub,
+                mk_rect(pad, sc(56, scale), txt_r, sc(76, scale)),
+                pal.text_sec,
+                235,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                0,
+                pal.frameless,
+            );
+
+            // Controls (Prev / Play-Pause / Next)
+            let cx_start = w - pad - ctrl_w;
+            let btn_y = sc(38, scale);
+            let btn_h = sc(30, scale);
+            let btn_w = sc(28, scale);
+            let gap = sc(6, scale);
+            let icon_on_accent = if pal.accent.luminance() > 145.0 {
+                Rgb::new(14, 16, 22)
+            } else {
+                Rgb::new(250, 252, 255)
+            };
+
+            for (i, cmd) in [
+                MediaCommand::Previous,
+                MediaCommand::TogglePlayPause,
+                MediaCommand::Next,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bl = cx_start + i as i32 * (btn_w + gap);
+                let br = mk_rect(bl, btn_y, bl + btn_w, btn_y + btn_h);
+                let is_center = i == 1;
+                let bg_c = if is_center {
+                    pal.accent
+                } else if pal.frameless {
+                    Rgb::new(18, 22, 30)
+                } else {
+                    pal.surface
+                };
+                let bg_a = if is_center {
+                    245
+                } else if pal.frameless {
+                    130
+                } else {
+                    235
+                };
+                let rad = if pal.chamfer { 0.0 } else { sc(8, scale) as f32 };
+                cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, rad, bg_c, bg_a);
+                if !is_center {
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, 1.0, pal.border, pal.border, if pal.frameless { 100 } else { 180 });
+                }
+                cv.draw_media_glyph(
+                    br,
+                    cmd,
+                    snap.is_playing,
+                    if is_center { icon_on_accent } else { pal.text },
+                );
+                if !self.cfg.edit_mode {
+                    self.media_hits.push(MediaHit { rect: br, cmd });
+                }
+            }
+
+            // Progress bar along bottom
+            let bar_t = h - sc(18, scale);
+            let bar_b = h - sc(13, scale);
+            if pal.segmented {
+                cv.draw_segmented_bar(pad, bar_t, w - pad, bar_b, prog, pal.accent, pal.track, 22);
+            } else {
+                cv.fill_rounded_rect(pad, bar_t, w - pad, bar_b, 2.5, pal.track, if pal.frameless { 100 } else { 215 });
+                let pw = ((w - pad * 2) as f32 * prog) as i32;
+                if pw > 2 {
+                    cv.fill_rounded_rect_grad(
+                        pad,
+                        bar_t,
+                        pad + pw,
+                        bar_b,
+                        2.5,
+                        pal.accent,
+                        if pal.neon || pal.robik { pal.accent2 } else { pal.accent },
+                        255,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    fn render_visualizer_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let style = self.style_for(WidgetKind::Visualizer);
+        let pal = self.palette_for_kind(WidgetKind::Visualizer);
+        let scale = self.eff_scale_for(WidgetKind::Visualizer);
+        let spec = self.spectrum;
+        let mode = self.cfg.visualizer_mode;
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Visualizer);
+        let f = &self.font_slots[WidgetKind::Visualizer.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        paint_visualizer_contents(
+            cv,
+            &pal,
+            style,
+            mode,
+            &spec,
+            scale,
+            self.cfg.edit_mode,
+            Some((sdc, f.badge)),
+        );
+    }
+
+    fn sync_note_controls(&mut self) {
+        if self.note_hwnd.is_invalid() || self.standalone_note_edit.is_invalid() {
+            return;
+        }
+        let scale = self.eff_scale_for(WidgetKind::Note);
+        let (bw, bh) = base_size(WidgetKind::Note, self.style_for(WidgetKind::Note));
+        let dw = sc(bw, scale);
+        let dh = sc(bh, scale);
+        let pad = sc(12, scale);
+        let show = self.cfg.note.enabled && !self.cfg.edit_mode;
+        unsafe {
+            let _ = MoveWindow(
+                self.standalone_note_edit,
+                pad,
+                sc(32, scale),
+                dw - pad * 2,
+                dh - sc(56, scale),
+                false,
+            );
+            if show {
+                self.syncing_note_text = true;
+                let win_text = self.cfg.note_text.replace('\n', "\r\n");
+                let current = read_edit_text(self.standalone_note_edit);
+                if current != win_text {
+                    let wide = to_wide(&win_text);
+                    let _ = SetWindowTextW(self.standalone_note_edit, PCWSTR(wide.as_ptr()));
+                }
+                self.syncing_note_text = false;
+                let _ = ShowWindow(self.standalone_note_edit, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.standalone_note_edit, SW_HIDE);
+            }
+        }
+    }
+
+    fn sync_todo_controls(&mut self) {
+        if self.todo_hwnd.is_invalid() || self.standalone_todo_edit.is_invalid() {
+            return;
+        }
+        let scale = self.eff_scale_for(WidgetKind::Todo);
+        let (bw, bh) = base_size(WidgetKind::Todo, self.style_for(WidgetKind::Todo));
+        let dw = sc(bw, scale);
+        let dh = sc(bh, scale);
+        let pad = sc(12, scale);
+        let show = self.cfg.todo.enabled && !self.cfg.edit_mode;
+        unsafe {
+            let _ = MoveWindow(
+                self.standalone_todo_edit,
+                pad,
+                dh - sc(38, scale),
+                dw - pad * 2 - sc(36, scale),
+                sc(26, scale),
+                false,
+            );
+            let _ = ShowWindow(
+                self.standalone_todo_edit,
+                if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+    }
+
+    fn render_pomodoro_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let pal = self.palette_for_kind(WidgetKind::Pomodoro);
+        let scale = self.eff_scale_for(WidgetKind::Pomodoro);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(14, scale);
+        let is_break = self.pomo.is_break;
+        let accent = if is_break { pal.done } else { pal.accent };
+        let total_secs = (if is_break {
+            self.cfg.break_minutes
+        } else {
+            self.cfg.pomodoro_minutes
+        }
+        .max(1))
+            * 60;
+        let rem = self.pomo.remaining_secs.min(total_secs);
+        let done_frac = 1.0 - (rem as f32 / total_secs as f32);
+        let time_s = format_mm_ss(rem);
+        let mode_lbl = self.pomo.done_banner.unwrap_or(if is_break { "BREAK" } else { "FOCUS" });
+        let start_lbl = if self.pomo.running { "Pause" } else { "Start" };
+        let on_accent = if accent.luminance() > 145.0 {
+            Rgb::new(14, 16, 22)
+        } else {
+            Rgb::new(250, 252, 255)
+        };
+
+        self.pomo_hits.clear();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Pomodoro);
+        let f = &self.font_slots[WidgetKind::Pomodoro.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        unsafe {
+            if pal.mond {
+                // Frameless editorial Pomodoro: centered wide-tracked label, giant countdown, hairline bar + pill controls
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "DRAG TIMER" } else { mode_lbl },
+                    mk_rect(pad, sc(12, scale), w - pad, sc(28, scale)),
+                    accent,
+                    245,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(4, scale),
+                    true,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.num_xl,
+                    &time_s,
+                    mk_rect(pad, sc(28, scale), w - pad, sc(92, scale)),
+                    pal.text,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+                cv.fill_rect(sc(34, scale), sc(98, scale), w - sc(34, scale), sc(100, scale), pal.track, 95);
+                let fw = ((w - sc(68, scale)) as f32 * done_frac) as i32;
+                if fw > 1 {
+                    cv.fill_rect(sc(34, scale), sc(98, scale), sc(34, scale) + fw, sc(100, scale), accent, 250);
+                }
+                let btn_t = sc(114, scale);
+                let btn_b = sc(142, scale);
+                let btn_w = sc(84, scale);
+                let rst_w = sc(62, scale);
+                let gap = sc(8, scale);
+                let x0 = (w - (btn_w + gap + rst_w)) / 2;
+                let start_r = mk_rect(x0, btn_t, x0 + btn_w, btn_b);
+                let reset_r = mk_rect(start_r.right + gap, btn_t, start_r.right + gap + rst_w, btn_b);
+                cv.fill_rounded_rect(start_r.left, start_r.top, start_r.right, start_r.bottom, sc(14, scale) as f32, Rgb::new(14, 18, 26), 130);
+                cv.stroke_rounded_rect(start_r.left, start_r.top, start_r.right, start_r.bottom, sc(14, scale) as f32, 1.2, accent, accent, 210);
+                cv.fill_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(14, scale) as f32, Rgb::new(14, 18, 26), 115);
+                cv.stroke_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(14, scale) as f32, 1.0, pal.border, pal.border, 120);
+                cv.draw_alpha_text(sdc, f.badge, start_lbl, start_r, pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                cv.draw_alpha_text(sdc, f.badge, "Reset", reset_r, pal.text_sec, 235, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                if !self.cfg.edit_mode {
+                    self.pomo_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                    self.pomo_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                }
+                let flip_r = mk_rect(sc(40, scale), sc(148, scale), w - sc(40, scale), h - sc(8, scale));
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if is_break { "SWITCH TO FOCUS" } else { "SWITCH TO BREAK" },
+                    flip_r,
+                    pal.text_muted,
+                    215,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    true,
+                );
+                if !self.cfg.edit_mode {
+                    self.pomo_hits.push(RectHit { rect: flip_r, action: DeskAction::PomodoroMode(!is_break) });
+                }
+                return;
+            }
+
+            if pal.minimal {
+                // Frameless Swiss stem timer
+                cv.fill_rounded_rect(sc(14, scale), sc(18, scale), sc(16, scale), h - sc(24, scale), 1.0, accent, 235);
+                let lx = sc(28, scale);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "TIMER · DRAG" } else { mode_lbl }, mk_rect(lx, sc(16, scale), w - pad, sc(32, scale)), accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(3, scale), true);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(lx, sc(30, scale), w - pad, sc(86, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                cv.fill_rect(lx, sc(92, scale), w - pad, sc(93, scale), pal.track, 90);
+                let fw = ((w - pad - lx) as f32 * done_frac) as i32;
+                if fw > 1 {
+                    cv.fill_rect(lx, sc(92, scale), lx + fw, sc(94, scale), accent, 245);
+                    cv.draw_aa_circle_fill((lx + fw) as f32, sc(93, scale) as f32, 2.4, accent, 255);
+                }
+                let btn_t = sc(108, scale);
+                let btn_b = sc(136, scale);
+                let start_r = mk_rect(lx, btn_t, lx + sc(86, scale), btn_b);
+                let reset_r = mk_rect(start_r.right + sc(8, scale), btn_t, start_r.right + sc(70, scale), btn_b);
+                let flip_r = mk_rect(reset_r.right + sc(8, scale), btn_t, w - pad, btn_b);
+                for (r, txt, col, hi) in [
+                    (start_r, start_lbl, accent, true),
+                    (reset_r, "Reset", pal.text_sec, false),
+                    (flip_r, if is_break { "Focus" } else { "Break" }, pal.text_muted, false),
+                ] {
+                    cv.fill_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, Rgb::new(14, 16, 22), 95);
+                    if hi {
+                        cv.stroke_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, 1.0, accent, accent, 200);
+                    }
+                    cv.draw_alpha_text(sdc, f.badge, txt, r, col, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                }
+                if !self.cfg.edit_mode {
+                    self.pomo_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                    self.pomo_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                    self.pomo_hits.push(RectHit { rect: flip_r, action: DeskAction::PomodoroMode(!is_break) });
+                }
+                return;
+            }
+
+            if pal.robik || pal.neon {
+                // Horizontal split card: glowing AA ring left + mode / Focus-Break toggle / Start+Reset right
+                let r_cx = sc(68, scale);
+                let r_cy = h / 2 + sc(2, scale);
+                let r_d = sc(98, scale);
+                cv.draw_aa_ring(r_cx, r_cy, r_d, 6.0 * scale, done_frac, pal.track, 210, accent, false);
+                cv.draw_alpha_text(sdc, f.time_md, &time_s, mk_rect(r_cx - sc(44, scale), r_cy - sc(16, scale), r_cx + sc(44, scale), r_cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(r_cx - sc(40, scale), r_cy + sc(10, scale), r_cx + sc(40, scale), r_cy + sc(26, scale)), accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                let rx = sc(132, scale);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    if self.cfg.edit_mode { "DRAG TIMER" } else if pal.robik { "POMODORO" } else { "FOCUS DECK" },
+                    mk_rect(rx, sc(24, scale), w - pad, sc(40, scale)),
+                    if pal.robik { pal.accent2 } else { pal.accent3 },
+                    245,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    sc(2, scale),
+                    false,
+                );
+                let focus_r = mk_rect(rx, sc(48, scale), rx + sc(62, scale), sc(70, scale));
+                let break_r = mk_rect(focus_r.right + sc(6, scale), sc(48, scale), focus_r.right + sc(68, scale), sc(70, scale));
+                for (r, txt, active, bc) in [
+                    (focus_r, "Focus", !is_break, pal.accent),
+                    (break_r, "Break", is_break, pal.done),
+                ] {
+                    cv.fill_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, if active { pal.surface } else { pal.bg }, 225);
+                    cv.stroke_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, 1.0, if active { bc } else { pal.border }, bc, if active { 230 } else { 90 });
+                    cv.draw_alpha_text(sdc, f.badge, txt, r, if active { pal.text } else { pal.text_muted }, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                }
+                let start_r = mk_rect(rx, sc(84, scale), w - pad, sc(116, scale));
+                cv.fill_rounded_rect_grad(
+                    start_r.left, start_r.top, start_r.right, start_r.bottom,
+                    sc(9, scale) as f32,
+                    accent,
+                    if pal.neon { pal.accent2 } else { pal.accent3 },
+                    245,
+                    true,
+                );
+                cv.draw_alpha_text(sdc, f.body, start_lbl, start_r, on_accent, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let reset_r = mk_rect(rx, sc(124, scale), w - pad, sc(150, scale));
+                cv.fill_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(8, scale) as f32, pal.surface, 230);
+                cv.stroke_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(8, scale) as f32, 1.0, pal.border, pal.border, 170);
+                cv.draw_alpha_text(sdc, f.badge, "Reset timer", reset_r, pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                if !self.cfg.edit_mode {
+                    self.pomo_hits.push(RectHit { rect: focus_r, action: DeskAction::PomodoroMode(false) });
+                    self.pomo_hits.push(RectHit { rect: break_r, action: DeskAction::PomodoroMode(true) });
+                    self.pomo_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                    self.pomo_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                }
+                return;
+            }
+
+            if pal.sakura || pal.ghibli || pal.vapor {
+                let r_cx = sc(68, scale);
+                let r_cy = h / 2 + sc(2, scale);
+                let r_d = sc(96, scale);
+                cv.draw_aa_ring(r_cx, r_cy, r_d, 5.5 * scale, done_frac, pal.track, 210, accent, false);
+                cv.draw_alpha_text(sdc, f.time_md, &time_s, mk_rect(r_cx - sc(44, scale), r_cy - sc(16, scale), r_cx + sc(44, scale), r_cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(r_cx - sc(40, scale), r_cy + sc(10, scale), r_cx + sc(40, scale), r_cy + sc(26, scale)), accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                let rx = sc(130, scale);
+                let lbl = if self.cfg.edit_mode {
+                    "DRAG"
+                } else if pal.sakura {
+                    "集中 · POMODORO"
+                } else if pal.ghibli {
+                    "QUIET FOCUS"
+                } else {
+                    "FOCUS // VAPOR"
+                };
+                cv.draw_alpha_text(sdc, f.badge, lbl, mk_rect(rx, sc(22, scale), w - pad, sc(38, scale)), if pal.vapor { pal.accent2 } else { pal.accent }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let focus_r = mk_rect(rx, sc(46, scale), rx + sc(62, scale), sc(68, scale));
+                let break_r = mk_rect(focus_r.right + sc(6, scale), sc(46, scale), focus_r.right + sc(68, scale), sc(68, scale));
+                for (r, txt, active, bc) in [
+                    (focus_r, "Focus", !is_break, pal.accent),
+                    (break_r, "Break", is_break, pal.done),
+                ] {
+                    cv.fill_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, if active { pal.surface } else { pal.bg }, 225);
+                    cv.stroke_rounded_rect(r.left, r.top, r.right, r.bottom, sc(6, scale) as f32, 1.0, if active { bc } else { pal.border }, bc, if active { 230 } else { 90 });
+                    cv.draw_alpha_text(sdc, f.badge, txt, r, if active { pal.text } else { pal.text_muted }, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                }
+                let start_r = mk_rect(rx, sc(82, scale), w - pad, sc(114, scale));
+                cv.fill_rounded_rect_grad(start_r.left, start_r.top, start_r.right, start_r.bottom, sc(9, scale) as f32, accent, if pal.sakura { pal.accent3 } else { pal.accent2 }, 245, true);
+                cv.draw_alpha_text(sdc, f.body, start_lbl, start_r, on_accent, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let reset_r = mk_rect(rx, sc(122, scale), w - pad, sc(148, scale));
+                cv.fill_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(8, scale) as f32, pal.surface, 230);
+                cv.stroke_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, sc(8, scale) as f32, 1.0, pal.border, pal.border, 170);
+                cv.draw_alpha_text(sdc, f.badge, "Reset timer", reset_r, pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                if !self.cfg.edit_mode {
+                    self.pomo_hits.push(RectHit { rect: focus_r, action: DeskAction::PomodoroMode(false) });
+                    self.pomo_hits.push(RectHit { rect: break_r, action: DeskAction::PomodoroMode(true) });
+                    self.pomo_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                    self.pomo_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                }
+                return;
+            }
+
+            if pal.manga {
+                let pw = w - sc(5, scale).max(4);
+                cv.fill_rect(sc(14, scale), sc(12, scale), sc(126, scale), sc(30, scale), accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { mode_lbl }, mk_rect(sc(14, scale), sc(12, scale), sc(126, scale), sc(30, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(sc(16, scale), sc(36, scale), pw - sc(14, scale), sc(98, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let bt = sc(106, scale);
+                let bb = sc(115, scale);
+                cv.fill_rect(sc(16, scale), bt, pw - sc(14, scale), bb, Rgb::new(230, 224, 212), 255);
+                let fw = ((pw - sc(30, scale)) as f32 * done_frac) as i32;
+                if fw > 2 {
+                    cv.fill_rect(sc(16, scale), bt, sc(16, scale) + fw, bb, accent, 255);
+                }
+                cv.stroke_rounded_rect(sc(16, scale), bt, pw - sc(14, scale), bb, 0.0, 1.5, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                let btn_t = sc(128, scale);
+                let btn_b = h - sc(22, scale);
+                let gap = sc(6, scale);
+                let bw = (pw - sc(30, scale) - gap * 2) / 3;
+                for (i, (lbl, act, hi)) in [
+                    (start_lbl, DeskAction::PomodoroStartPause, true),
+                    ("Reset", DeskAction::PomodoroReset, false),
+                    (if is_break { "Focus" } else { "Break" }, DeskAction::PomodoroMode(!is_break), false),
+                ].into_iter().enumerate() {
+                    let bl = sc(16, scale) + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    cv.fill_rect(br.left, br.top, br.right, br.bottom, if hi { accent } else { Rgb::new(255, 253, 248) }, 255);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, br, if hi { Rgb::new(255, 252, 246) } else { pal.text }, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    if !self.cfg.edit_mode {
+                        self.pomo_hits.push(RectHit { rect: br, action: act });
+                    }
+                }
+                return;
+            }
+
+            if pal.mecha {
+                cv.fill_rect(pad, sc(10, scale), pad + sc(62, scale), sc(24, scale), accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "COUNT" }, mk_rect(pad, sc(10, scale), pad + sc(62, scale), sc(24, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(pad + sc(70, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let r_cx = w / 2;
+                let r_cy = sc(78, scale);
+                let r_d = sc(96, scale);
+                cv.draw_aa_ring(r_cx, r_cy, r_d, 6.0 * scale, done_frac, pal.track, 215, accent, true);
+                cv.draw_alpha_text(sdc, f.time_md, &time_s, mk_rect(r_cx - sc(46, scale), r_cy - sc(16, scale), r_cx + sc(46, scale), r_cy + sc(12, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let btn_t = sc(136, scale);
+                let btn_b = h - sc(18, scale);
+                let gap = sc(6, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                for (i, (lbl, act, hi)) in [
+                    (if self.pomo.running { "PAUSE" } else { "START" }, DeskAction::PomodoroStartPause, true),
+                    ("RESET", DeskAction::PomodoroReset, false),
+                    (if is_break { "FOCUS" } else { "BREAK" }, DeskAction::PomodoroMode(!is_break), false),
+                ].into_iter().enumerate() {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    cv.fill_rect(br.left, br.top, br.right, br.bottom, if hi { accent } else { pal.surface }, 245);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 0.0, 1.0, if hi { accent } else { pal.border }, pal.accent2, 210);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, br, if hi { Rgb::new(12, 12, 14) } else { pal.text }, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    if !self.cfg.edit_mode {
+                        self.pomo_hits.push(RectHit { rect: br, action: act });
+                    }
+                }
+                return;
+            }
+
+            if pal.retro {
+                // Retro CRT timer well + tactile keycap buttons
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "[ DRAG.MODE ]" } else { "[ POMO.CLK ]" }, mk_rect(pad, sc(7, scale), w - pad, sc(22, scale)), accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let scr_t = sc(25, scale);
+                let scr_b = sc(102, scale);
+                cv.fill_rounded_rect(pad, scr_t, w - pad, scr_b, 4.0, Rgb::new(10, 7, 4), 224);
+                cv.stroke_rounded_rect(pad, scr_t, w - pad, scr_b, 4.0, 1.0, pal.border, pal.border, 160);
+                cv.draw_alpha_text(sdc, f.num_xl, &format!(">{time_s}"), mk_rect(pad, scr_t + sc(4, scale), w - pad, scr_t + sc(54, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(pad, scr_t + sc(54, scale), w - pad, scr_b - sc(4, scale)), accent, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_segmented_bar(pad, sc(110, scale), w - pad, sc(118, scale), done_frac, accent, pal.track, 20);
+                let btn_t = sc(126, scale);
+                let btn_b = h - sc(12, scale);
+                let gap = sc(6, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                for (i, (lbl, act, hi)) in [
+                    (if self.pomo.running { "PAUSE" } else { "START" }, DeskAction::PomodoroStartPause, true),
+                    ("RESET", DeskAction::PomodoroReset, false),
+                    (if is_break { "FOCUS" } else { "BREAK" }, DeskAction::PomodoroMode(!is_break), false),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, if hi { accent } else { pal.surface }, 240);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, 1.0, pal.border, pal.border, 190);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, br, if hi { on_accent } else { pal.text }, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    if !self.cfg.edit_mode {
+                        self.pomo_hits.push(RectHit { rect: br, action: act });
+                    }
+                }
+                return;
+            }
+
+            // Obsidian / Cyber HUD: centered AA ring + Focus/Break + Start/Reset controls
+            let header = if self.cfg.edit_mode {
+                "TIMER · DRAG"
+            } else if pal.chamfer {
+                "TMR // FOCUS"
+            } else {
+                "POMODORO"
+            };
+            cv.draw_alpha_text(sdc, f.badge, header, mk_rect(pad, sc(8, scale), w - pad, sc(24, scale)), if pal.chamfer { pal.accent } else { pal.text_muted }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            let r_cx = w / 2;
+            let r_cy = sc(74, scale);
+            let r_d = sc(96, scale);
+            cv.draw_aa_ring(r_cx, r_cy, r_d, 6.0 * scale, done_frac, pal.track, 215, accent, pal.segmented);
+            cv.draw_alpha_text(sdc, f.time_md, &time_s, mk_rect(r_cx - sc(46, scale), r_cy - sc(18, scale), r_cx + sc(46, scale), r_cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(r_cx - sc(44, scale), r_cy + sc(10, scale), r_cx + sc(44, scale), r_cy + sc(26, scale)), accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+            let rad = if pal.chamfer { 0.0 } else { sc(7, scale) as f32 };
+            let btn_y = h - sc(40, scale);
+            let btn_b = h - sc(12, scale);
+            let gap = sc(6, scale);
+            let main_w = sc(96, scale);
+            let rst_w = sc(62, scale);
+            let flp_w = w - pad * 2 - main_w - rst_w - gap * 2;
+            let start_r = mk_rect(pad, btn_y, pad + main_w, btn_b);
+            let reset_r = mk_rect(start_r.right + gap, btn_y, start_r.right + gap + rst_w, btn_b);
+            let flip_r = mk_rect(reset_r.right + gap, btn_y, reset_r.right + gap + flp_w, btn_b);
+            cv.fill_rounded_rect(start_r.left, start_r.top, start_r.right, start_r.bottom, rad, accent, 245);
+            cv.fill_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, rad, pal.surface, 235);
+            cv.stroke_rounded_rect(reset_r.left, reset_r.top, reset_r.right, reset_r.bottom, rad, 1.0, pal.border, pal.border, 190);
+            cv.fill_rounded_rect(flip_r.left, flip_r.top, flip_r.right, flip_r.bottom, rad, pal.surface, 235);
+            cv.stroke_rounded_rect(flip_r.left, flip_r.top, flip_r.right, flip_r.bottom, rad, 1.0, pal.border, pal.border, 190);
+            cv.draw_alpha_text(sdc, f.badge, start_lbl, start_r, on_accent, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            cv.draw_alpha_text(sdc, f.badge, "Reset", reset_r, pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            cv.draw_alpha_text(sdc, f.badge, if is_break { "Focus" } else { "Break" }, flip_r, pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+            if !self.cfg.edit_mode {
+                self.pomo_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                self.pomo_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                self.pomo_hits.push(RectHit { rect: flip_r, action: DeskAction::PomodoroMode(!is_break) });
+            }
+        }
+    }
+
+    fn render_network_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let style = self.style_for(WidgetKind::Network);
+        let pal = self.palette_for_kind(WidgetKind::Network);
+        let scale = self.eff_scale_for(WidgetKind::Network);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(14, scale);
+        let snap = self.net.snapshot.clone();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Network);
+        let f = &self.font_slots[WidgetKind::Network.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        let tag = if self.cfg.edit_mode {
+            "NET · DRAG"
+        } else {
+            match style {
+                WidgetStyle::Cyber => "NET // UPLINK",
+                WidgetStyle::Retro => "[ NET.IO ]",
+                WidgetStyle::Mecha => "COMMS_LINK",
+                WidgetStyle::Sakura => "通信 // NET",
+                WidgetStyle::Manga => "NET!!",
+                WidgetStyle::Ghibli => "NETWORK",
+                WidgetStyle::Vapor => "DATA // STREAM",
+                _ => "NETWORK",
+            }
+        };
+
+        unsafe {
+            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+            let txt_shadow = pal.frameless || pal.vapor;
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                tag,
+                mk_rect(pad, sc(9, scale), pw - sc(90, scale), sc(24, scale)),
+                if pal.manga || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                },
+                245,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                if pal.mond { sc(2, scale) } else { 0 },
+                txt_shadow,
+            );
+            let adapter_short: String = snap.adapter_name.chars().take(16).collect();
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                if adapter_short.is_empty() { "IDLE" } else { &adapter_short },
+                mk_rect(pw - sc(116, scale), sc(9, scale), pw - pad, sc(24, scale)),
+                pal.text_muted,
+                225,
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                0,
+                txt_shadow,
+            );
+
+            // Live Down / Up readouts
+            let mid = pw / 2;
+            cv.draw_alpha_text(
+                sdc,
+                f.num_sm,
+                &format!("↓ {}", format_rate_compact(snap.down_bps)),
+                mk_rect(pad, sc(26, scale), mid - sc(4, scale), sc(50, scale)),
+                pal.accent2,
+                255,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.num_sm,
+                &format!("↑ {}", format_rate_compact(snap.up_bps)),
+                mk_rect(mid + sc(4, scale), sc(26, scale), pw - pad, sc(50, scale)),
+                pal.accent,
+                255,
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+
+            // Dual sparkline graph box
+            let gl = pad;
+            let gt = sc(56, scale);
+            let gr = pw - pad;
+            let gb = h - if pal.mecha { sc(16, scale) } else { sc(14, scale) };
+            let gh = (gb - gt).max(16) as f32;
+            if !pal.frameless {
+                cv.fill_rounded_rect(
+                    gl,
+                    gt,
+                    gr,
+                    gb,
+                    if pal.manga || pal.chamfer { 0.0 } else { 4.0 },
+                    if pal.manga { Rgb::new(236, 230, 218) } else { Rgb::new(8, 12, 18) },
+                    if pal.manga { 235 } else { 150 },
+                );
+            } else {
+                cv.fill_rect(gl, gb - 1, gr, gb, pal.track, 90);
+            }
+            let max_bps = snap
+                .down_hist
+                .iter()
+                .chain(snap.up_hist.iter())
+                .copied()
+                .fold(64.0 * 1024.0, f64::max);
+            let n = snap.down_hist.len().max(2);
+            let dx = (gr - gl - 4).max(1) as f32 / (n - 1) as f32;
+
+            // Subtle download area fill + crisp line
+            for i in 0..(n - 1) {
+                let x0 = gl as f32 + 2.0 + i as f32 * dx;
+                let x1 = gl as f32 + 2.0 + (i + 1) as f32 * dx;
+                let d0 = (snap.down_hist[i] / max_bps).clamp(0.0, 1.0) as f32;
+                let d1 = (snap.down_hist[i + 1] / max_bps).clamp(0.0, 1.0) as f32;
+                let u0 = (snap.up_hist[i] / max_bps).clamp(0.0, 1.0) as f32;
+                let u1 = (snap.up_hist[i + 1] / max_bps).clamp(0.0, 1.0) as f32;
+                let yd0 = gb as f32 - 2.0 - d0 * (gh - 6.0);
+                let yd1 = gb as f32 - 2.0 - d1 * (gh - 6.0);
+                let yu0 = gb as f32 - 2.0 - u0 * (gh - 6.0);
+                let yu1 = gb as f32 - 2.0 - u1 * (gh - 6.0);
+
+                // Soft vertical wash under down curve
+                let fill_x0 = x0.round() as i32;
+                let fill_x1 = (x1.round() as i32).max(fill_x0 + 1);
+                let top_fill = yd0.min(yd1).round() as i32;
+                if gb - top_fill > 2 {
+                    cv.fill_rect(fill_x0, top_fill, fill_x1, gb - 1, pal.accent2, 42);
+                }
+                cv.draw_aa_capsule(x0, yd0, x1, yd1, 1.35 * scale, pal.accent2, 248);
+                cv.draw_aa_capsule(x0, yu0, x1, yu1, 1.05 * scale, pal.accent, 215);
+            }
+        }
+    }
+
+    fn render_gpu_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let style = self.style_for(WidgetKind::Gpu);
+        let pal = self.palette_for_kind(WidgetKind::Gpu);
+        let scale = self.eff_scale_for(WidgetKind::Gpu);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(14, scale);
+        let snap = self.gpu.snapshot.clone();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Gpu);
+        let f = &self.font_slots[WidgetKind::Gpu.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        let tag = if self.cfg.edit_mode {
+            "GPU · DRAG"
+        } else {
+            match style {
+                WidgetStyle::Cyber => "GPU // CORE",
+                WidgetStyle::Retro => "[ GPU.0 ]",
+                WidgetStyle::Mecha => "CORE_GPU",
+                WidgetStyle::Sakura => "描写 // GPU",
+                WidgetStyle::Manga => "GPU!!",
+                _ => "GPU & VRAM",
+            }
+        };
+
+        unsafe {
+            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+            let txt_shadow = pal.frameless || pal.vapor;
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                tag,
+                mk_rect(pad, sc(9, scale), pw - sc(74, scale), sc(24, scale)),
+                if pal.manga || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                },
+                245,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                if pal.mond { sc(2, scale) } else { 0 },
+                txt_shadow,
+            );
+            if let Some(temp) = snap.temp_c {
+                let t_col = if temp >= 82 {
+                    Rgb::new(248, 113, 113)
+                } else if temp >= 70 {
+                    Rgb::new(251, 191, 36)
+                } else if pal.manga {
+                    Rgb::new(22, 128, 60)
+                } else {
+                    pal.done
+                };
+                let tr = mk_rect(pw - sc(58, scale), sc(8, scale), pw - pad, sc(25, scale));
+                if !pal.frameless {
+                    cv.fill_rounded_rect(
+                        tr.left,
+                        tr.top,
+                        tr.right,
+                        tr.bottom,
+                        if pal.manga || pal.chamfer || pal.mecha { 2.0 } else { 6.0 },
+                        if pal.manga { pal.bg } else { Rgb::new(10, 14, 20) },
+                        215,
+                    );
+                }
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &format!("{temp}°C"),
+                    tr,
+                    t_col,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    txt_shadow,
+                );
+            }
+
+            // Left AA ring: GPU load %
+            let ring_cx = sc(54, scale);
+            let ring_cy = h / 2 + sc(6, scale);
+            let ring_d = sc(70, scale);
+            cv.draw_aa_ring(
+                ring_cx,
+                ring_cy,
+                ring_d,
+                5.4 * scale,
+                snap.load_pct as f32 / 100.0,
+                pal.track,
+                if pal.frameless { 110 } else { 215 },
+                pal.accent,
+                pal.segmented,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.num_sm,
+                &format!("{}%", snap.load_pct),
+                mk_rect(ring_cx - sc(32, scale), ring_cy - sc(13, scale), ring_cx + sc(32, scale), ring_cy + sc(9, scale)),
+                pal.text,
+                255,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                "LOAD",
+                mk_rect(ring_cx - sc(28, scale), ring_cy + sc(8, scale), ring_cx + sc(28, scale), ring_cy + sc(22, scale)),
+                pal.text_muted,
+                235,
+                DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+
+            // Right column: adapter name + VRAM meter
+            let rx = sc(102, scale);
+            cv.draw_alpha_text(
+                sdc,
+                f.title,
+                &snap.name,
+                mk_rect(rx, sc(36, scale), pw - pad, sc(58, scale)),
+                pal.text,
+                255,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                0,
+                txt_shadow,
+            );
+            let vram_label = if snap.vram_total_gb > 0.0 {
+                format!("{:.1}/{:.1} GB  ({}%)", snap.vram_used_gb, snap.vram_total_gb, snap.vram_pct)
+            } else {
+                "VRAM N/A".to_string()
+            };
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                "VRAM",
+                mk_rect(rx, sc(66, scale), rx + sc(48, scale), sc(80, scale)),
+                pal.text_sec,
+                240,
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+            cv.draw_alpha_text(
+                sdc,
+                f.badge,
+                &vram_label,
+                mk_rect(rx + sc(38, scale), sc(66, scale), pw - pad, sc(80, scale)),
+                pal.accent2,
+                250,
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                0,
+                txt_shadow,
+            );
+            let bt = sc(84, scale);
+            let bb = sc(92, scale);
+            if pal.segmented {
+                cv.draw_segmented_bar(rx, bt, pw - pad, bb, snap.vram_pct as f32 / 100.0, pal.accent2, pal.track, 16);
+            } else {
+                cv.fill_rounded_rect(rx, bt, pw - pad, bb, 3.0, pal.track, if pal.frameless { 100 } else { 215 });
+                let fw = ((pw - pad - rx) as f32 * snap.vram_pct as f32 / 100.0) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect_grad(rx, bt, rx + fw, bb, 3.0, pal.accent2, pal.accent, 250, true);
+                }
+                if pal.manga {
+                    cv.stroke_rounded_rect(rx, bt, pw - pad, bb, 0.0, 1.3, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                }
+            }
+        }
+    }
+
+    fn render_dock_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let pal = self.palette_for_kind(WidgetKind::Dock);
+        let scale = self.eff_scale_for(WidgetKind::Dock);
+        let w = cv.w;
+        let h = cv.h;
+        let pad = sc(12, scale);
+        let items: Vec<DockShortcut> = self.cfg.dock_items.clone();
+        self.dock_hits.clear();
+        self.paint_layered_backdrop(cv, &pal, scale);
+
+        let _ = self.ensure_fonts(WidgetKind::Dock);
+        let f = &self.font_slots[WidgetKind::Dock.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        unsafe {
+            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+            let ph = if pal.manga { h - sc(5, scale).max(4) } else { h };
+            if items.is_empty() {
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    if self.cfg.edit_mode {
+                        "DOCK · DRAG TO MOVE"
+                    } else {
+                        "Add shortcuts in OxideWall → Widgets"
+                    },
+                    mk_rect(pad, 0, pw - pad, ph),
+                    if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
+                    235,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    pal.frameless,
+                );
+                return;
+            }
+            let gap = sc(6, scale);
+            let n = items.len() as i32;
+            let bw = ((pw - pad * 2 - gap * (n - 1)) / n).max(sc(40, scale));
+            let bt = sc(10, scale);
+            let bb = ph - sc(10, scale);
+            let rad = if pal.chamfer || pal.mecha || pal.manga {
+                0.0
+            } else {
+                sc(10, scale) as f32
+            };
+            let on_accent = if pal.accent.luminance() > 145.0 {
+                Rgb::new(14, 16, 22)
+            } else {
+                Rgb::new(250, 252, 255)
+            };
+
+            for (i, sc_item) in items.into_iter().enumerate() {
+                let bl = pad + i as i32 * (bw + gap);
+                let br = mk_rect(bl, bt, bl + bw, bb);
+                let bg_c = if pal.frameless {
+                    Rgb::new(16, 20, 28)
+                } else if pal.manga {
+                    Rgb::new(255, 253, 248)
+                } else {
+                    pal.surface
+                };
+                let bg_a = if pal.frameless { 125 } else { 235 };
+                cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, rad, bg_c, bg_a);
+                cv.stroke_rounded_rect(
+                    br.left,
+                    br.top,
+                    br.right,
+                    br.bottom,
+                    rad,
+                    if pal.manga { 1.8 } else { 1.0 },
+                    if pal.manga { Rgb::new(14, 14, 18) } else { pal.border },
+                    pal.accent,
+                    if pal.frameless { 145 } else { 200 },
+                );
+
+                // Stylized monogram badge circle/square
+                let initial = sc_item
+                    .label
+                    .chars()
+                    .next()
+                    .unwrap_or('•')
+                    .to_uppercase()
+                    .to_string();
+                let icon_cx = (br.left + br.right) as f32 * 0.5;
+                let icon_cy = br.top as f32 + sc(18, scale) as f32;
+                let icon_r = sc(11, scale) as f32;
+                cv.draw_aa_circle_fill(icon_cx, icon_cy, icon_r, pal.accent, 235);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &initial,
+                    mk_rect(br.left, br.top + sc(6, scale), br.right, br.top + sc(30, scale)),
+                    on_accent,
+                    255,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    0,
+                    false,
+                );
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    &sc_item.label,
+                    mk_rect(br.left + 2, br.bottom - sc(20, scale), br.right - 2, br.bottom - sc(3, scale)),
+                    pal.text,
+                    250,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    0,
+                    pal.frameless,
+                );
+                if !self.cfg.edit_mode {
+                    self.dock_hits.push(DockHit {
+                        rect: br,
+                        path: sc_item.path,
+                    });
+                }
+            }
+        }
+    }
+
+    fn ensure_photo_cached(&mut self, max_w: u32, max_h: u32) -> Option<DecodedPhoto> {
+        let Some(ref path) = self.cfg.photo_path else {
+            self.photo_cache = None;
+            return None;
+        };
+        if path.as_os_str().is_empty() {
+            self.photo_cache = None;
+            return None;
+        }
+        let needs_load = match self.photo_cache {
+            Some(ref c) => c.path != *path || c.max_w != max_w || c.max_h != max_h,
+            None => true,
+        };
+        if needs_load {
+            let decoded = decode_photo_wic(path, max_w, max_h).ok();
+            self.photo_cache = Some(PhotoCache {
+                path: path.clone(),
+                max_w,
+                max_h,
+                photo: decoded,
+            });
+        }
+        self.photo_cache.as_ref().and_then(|c| c.photo.clone())
+    }
+
+    fn render_photo_canvas(&mut self, cv: &mut RgbaCanvas) {
+        let style = self.style_for(WidgetKind::Photo);
+        let pal = self.palette_for_kind(WidgetKind::Photo);
+        let scale = self.eff_scale_for(WidgetKind::Photo);
+        let w = cv.w;
+        let h = cv.h;
+        let caption = self.cfg.photo_caption.trim().to_string();
+        let has_cap = !caption.is_empty();
+        let pad = if pal.frameless { sc(4, scale) } else { sc(10, scale) };
+        let top_pad = if pal.sakura || pal.mecha || pal.manga { sc(12, scale) } else { pad };
+        let bot_pad = if has_cap {
+            if pal.mecha { sc(42, scale) } else { sc(34, scale) }
+        } else if pal.mecha {
+            sc(14, scale)
+        } else {
+            pad
+        };
+        let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+        let ph = if pal.manga { h - sc(5, scale).max(4) } else { h };
+        let img_l = pad;
+        let img_t = top_pad;
+        let img_r = (pw - pad).max(img_l + 8);
+        let img_b = (ph - bot_pad).max(img_t + 8);
+
+        self.paint_layered_backdrop(cv, &pal, scale);
+        let photo = self.ensure_photo_cached((img_r - img_l) as u32, (img_b - img_t) as u32);
+        let _ = self.ensure_fonts(WidgetKind::Photo);
+        let f = &self.font_slots[WidgetKind::Photo.idx()].as_ref().unwrap().fonts;
+        let sdc = self.scratch_dc;
+
+        if let Some(ref im) = photo {
+            let round_r = if pal.chamfer || pal.mecha || pal.manga {
+                0.0
+            } else {
+                sc(10, scale) as f32
+            };
+            cv.blit_pbgra_centered(im, img_l, img_t, img_r, img_b, round_r);
+            if pal.sakura {
+                cv.draw_sakura_flower(pw as f32 - sc(22, scale) as f32, sc(22, scale) as f32, sc(11, scale) as f32, 0.35, pal.accent, 210);
+            } else if pal.ghibli {
+                let dc = sc(12, scale) as f32;
+                cv.draw_diamond(dc, dc, sc(3, scale) as f32, pal.accent, 240);
+                cv.draw_diamond(pw as f32 - dc, dc, sc(3, scale) as f32, pal.accent, 240);
+            }
+        } else {
+            unsafe {
+                let cx = (img_l + img_r) as f32 * 0.5;
+                let cy = (img_t + img_b) as f32 * 0.5 - sc(12, scale) as f32;
+                cv.draw_aa_circle_stroke(cx, cy, sc(24, scale) as f32, 1.5, pal.accent, 185);
+                cv.draw_diamond(cx, cy, sc(8, scale) as f32, pal.accent2, 200);
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    if self.cfg.edit_mode { "PHOTO · DRAG" } else { "Pick PNG/JPG in Widgets" },
+                    mk_rect(img_l + 4, (cy + sc(28, scale) as f32) as i32, img_r - 4, img_b - 6),
+                    pal.text_sec,
+                    235,
+                    DT_CENTER.0 | DT_WORDBREAK.0,
+                    0,
+                    pal.frameless,
+                );
+            }
+        }
+
+        if has_cap {
+            unsafe {
+                cv.draw_alpha_text(
+                    sdc,
+                    f.small,
+                    &caption,
+                    mk_rect(pad, img_b + sc(4, scale), pw - pad, ph - if pal.mecha { sc(10, scale) } else { sc(6, scale) }),
+                    if style == WidgetStyle::Manga { pal.text } else { pal.text_sec },
+                    250,
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    if pal.mond { sc(2, scale) } else { 0 },
+                    pal.frameless,
+                );
+            }
+        }
+    }
+
+    fn render_layered(&mut self, kind: WidgetKind, move_pos: Option<POINT>) {
+        if !kind.is_layered_dib() {
+            return;
+        }
+        let hwnd = self.hwnd_for(kind);
+        if hwnd.is_invalid() {
+            return;
+        }
+        let style = self.style_for(kind);
+        let scale = self.eff_scale_for(kind);
+        let (bw, bh) = base_size_for_state(
+            kind,
+            style,
+            self.cfg.visualizer_mode,
+            self.drives.len(),
+            self.cfg.dock_items.len(),
+        );
+        let w = sc(bw, scale);
+        let h = sc(bh, scale);
+        let mut cv = RgbaCanvas::new(w, h);
+        match kind {
+            WidgetKind::Clock => self.render_clock_canvas(&mut cv),
+            WidgetKind::SysMon => self.render_sysmon_canvas(&mut cv),
+            WidgetKind::Media => self.render_media_canvas(&mut cv),
+            WidgetKind::Visualizer => self.render_visualizer_canvas(&mut cv),
+            WidgetKind::Pomodoro => self.render_pomodoro_canvas(&mut cv),
+            WidgetKind::Network => self.render_network_canvas(&mut cv),
+            WidgetKind::Gpu => self.render_gpu_canvas(&mut cv),
+            WidgetKind::Dock => self.render_dock_canvas(&mut cv),
+            WidgetKind::Photo => self.render_photo_canvas(&mut cv),
+            WidgetKind::Desk | WidgetKind::Note | WidgetKind::Todo => return,
+        }
+        let const_alpha = self.cfg.effective_opacity(self.placement_for(kind));
+        unsafe {
+            cv.flush_to_layered_window(hwnd, self.scratch_dc, const_alpha, move_pos);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Desk widget (GDI + native child EDIT controls)
+    // ------------------------------------------------------------------------
+
+    fn paint_desk_frame(&self, hdc: HDC, client: &RECT, pal: &Palette, style: WidgetStyle) {
+        self.paint_card_frame(hdc, client, pal, style, self.eff_scale_for(WidgetKind::Desk));
+    }
+
+    fn paint_card_frame(&self, hdc: HDC, client: &RECT, pal: &Palette, style: WidgetStyle, scale: f32) {
+        let w = client.right;
+        let h = client.bottom;
+        let edit_border = Rgb::new(232, 106, 31);
+        let border = if self.cfg.edit_mode {
+            edit_border
+        } else {
+            pal.border
+        };
+        let bw = if self.cfg.edit_mode {
+            sc(2, scale).max(2)
+        } else {
+            1
+        };
+
+        unsafe {
+            let bg = CreateSolidBrush(pal.bg.to_colorref());
+            let _ = FillRect(hdc, client, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+
+            if pal.chamfer {
+                draw_chamfer_frame(hdc, w, h, sc(14, scale), pal.bg.to_colorref(), border.to_colorref(), bw);
+            } else if pal.manga {
+                draw_rounded_box(hdc, mk_rect(0, 0, w, h), 0, pal.bg.to_colorref(), border.to_colorref(), bw.max(3));
+                let stripe = CreateSolidBrush(pal.accent.to_colorref());
+                let _ = FillRect(hdc, &mk_rect(0, 0, sc(6, scale).max(5), h), stripe);
+                let _ = DeleteObject(HGDIOBJ(stripe.0));
+            } else if pal.gradient_bg {
+                // Smooth vertical gradient bands for Robik / Neon
+                let bands = 24;
+                for i in 0..bands {
+                    let y0 = h * i / bands;
+                    let y1 = h * (i + 1) / bands;
+                    let c = pal.bg.mix(pal.bg2, i as f32 / bands as f32);
+                    let b = CreateSolidBrush(c.to_colorref());
+                    let _ = FillRect(hdc, &mk_rect(0, y0, w, y1), b);
+                    let _ = DeleteObject(HGDIOBJ(b.0));
+                }
+                let pen = CreatePen(PS_SOLID, bw.max(1), border.to_colorref());
+                let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+                let old_b = SelectObject(hdc, windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH));
+                let _ = RoundRect(hdc, 0, 0, w, h, sc(16, scale), sc(16, scale));
+                let _ = SelectObject(hdc, old_b);
+                let _ = SelectObject(hdc, old_p);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                if pal.robik {
+                    let top_b = CreateSolidBrush(pal.accent.to_colorref());
+                    let _ = FillRect(hdc, &mk_rect(0, 0, w, sc(5, scale).max(3)), top_b);
+                    let _ = DeleteObject(HGDIOBJ(top_b.0));
+                }
+            } else if pal.minimal || pal.mond {
+                if self.cfg.edit_mode {
+                    draw_rounded_box(hdc, mk_rect(0, 0, w, h), sc(16, scale), pal.bg.to_colorref(), border.to_colorref(), bw);
+                } else {
+                    draw_line(hdc, sc(16, scale), sc(2, scale), w - sc(16, scale), sc(2, scale), pal.border.to_colorref(), 1);
+                }
+            } else {
+                let r = if style == WidgetStyle::Retro {
+                    sc(6, scale)
+                } else {
+                    sc(16, scale)
+                };
+                draw_rounded_box(hdc, mk_rect(0, 0, w, h), r, pal.bg.to_colorref(), border.to_colorref(), bw);
+            }
+
+            if style == WidgetStyle::Retro && !self.cfg.edit_mode {
+                draw_rounded_box(
+                    hdc,
+                    mk_rect(sc(4, scale), sc(4, scale), w - sc(4, scale), h - sc(4, scale)),
+                    sc(4, scale),
+                    pal.bg.to_colorref(),
+                    Rgb::new(72, 46, 20).to_colorref(),
+                    1,
+                );
+            }
+
+            if pal.scanlines {
+                let line_col = if style == WidgetStyle::Cyber {
+                    Rgb::new(12, 22, 34).to_colorref()
+                } else {
+                    Rgb::new(28, 20, 12).to_colorref()
+                };
+                let step = sc(4, scale).max(3);
+                let mut y = step;
+                while y < h - 2 {
+                    draw_line(hdc, 2, y, w - 2, y, line_col, 1);
+                    y += step;
+                }
+            }
+
+            if pal.brackets {
+                let bl = sc(14, scale);
+                draw_line(hdc, 2, 2, bl, 2, pal.accent.to_colorref(), 2);
+                draw_line(hdc, 2, 2, 2, bl, pal.accent.to_colorref(), 2);
+                draw_line(hdc, w - bl, h - 3, w - 3, h - 3, pal.accent2.to_colorref(), 2);
+                draw_line(hdc, w - 3, h - bl, w - 3, h - 3, pal.accent2.to_colorref(), 2);
+            }
+        }
+    }
+
+    fn paint_desk(&mut self, hdc: HDC, client: &RECT) {
+        let style = self.style_for(WidgetKind::Desk);
+        let pal = self.palette_for_kind(WidgetKind::Desk);
+        let scale = self.eff_scale_for(WidgetKind::Desk);
+        let _ = self.ensure_fonts(WidgetKind::Desk);
+        let f = &self.font_slots[WidgetKind::Desk.idx()].as_ref().unwrap().fonts;
+        self.desk_hits.clear();
+
+        unsafe {
+            self.paint_desk_frame(hdc, client, &pal, style);
+            let pad = sc(12, scale);
+            let tab_y = sc(10, scale);
+            let tab_h = sc(24, scale);
+            let tabs = match style {
+                WidgetStyle::Cyber => ["NOTES", "TASKS", "TIMER"],
+                WidgetStyle::Retro => ["[NOTE]", "[TODO]", "[TIME]"],
+                WidgetStyle::Mond => ["NOTES", "TO-DO", "FOCUS"],
+                _ => ["Notes", "To-Do", "Focus"],
+            };
+            let tab_gap = sc(4, scale);
+            let avail_tab_w = client.right - pad * 2 - tab_gap * 2;
+            let tab_w = avail_tab_w / 3;
+
+            for (i, label) in tabs.iter().enumerate() {
+                let l = pad + i as i32 * (tab_w + tab_gap);
+                let r = mk_rect(l, tab_y, l + tab_w, tab_y + tab_h);
+                let active = self.cfg.desk_tab == i as u8;
+                if pal.minimal || pal.mond {
+                    if active {
+                        draw_line(hdc, l + sc(8, scale), r.bottom, r.right - sc(8, scale), r.bottom, pal.accent.to_colorref(), 2);
+                    }
+                } else {
+                    draw_rounded_box(
+                        hdc,
+                        r,
+                        if style == WidgetStyle::Retro {
+                            sc(3, scale)
+                        } else {
+                            sc(8, scale)
+                        },
+                        if active { pal.surface.to_colorref() } else { pal.bg.to_colorref() },
+                        if active { pal.accent.to_colorref() } else { pal.bg.to_colorref() },
+                        1,
+                    );
+                }
+                draw_label(
+                    hdc,
+                    f.small,
+                    label,
+                    r,
+                    if active { pal.text.to_colorref() } else { pal.text_muted.to_colorref() },
+                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                );
+                if !self.cfg.edit_mode {
+                    self.desk_hits.push(RectHit {
+                        rect: r,
+                        action: DeskAction::SwitchTab(i as u8),
+                    });
+                }
+            }
+
+            let div_y = sc(42, scale);
+            draw_line(hdc, pad, div_y, client.right - pad, div_y, pal.border.to_colorref(), 1);
+
+            if self.cfg.edit_mode {
+                draw_label(
+                    hdc,
+                    f.body,
+                    "Drag anywhere to move\nClick Done dragging when set",
+                    mk_rect(pad, sc(96, scale), client.right - pad, client.bottom - pad),
+                    Rgb::new(232, 106, 31).to_colorref(),
+                    DT_CENTER.0 | DT_WORDBREAK.0,
+                );
+                return;
+            }
+
+            let on_accent = if pal.accent.luminance() > 145.0 {
+                Rgb::new(14, 16, 22).to_colorref()
+            } else {
+                Rgb::new(250, 252, 255).to_colorref()
+            };
+
+            match self.cfg.desk_tab {
+                0 => {
+                    draw_label(
+                        hdc,
+                        f.badge,
+                        if style == WidgetStyle::Retro {
+                            "SYNC: LOCAL // OK"
+                        } else {
+                            "Auto-saved locally"
+                        },
+                        mk_rect(pad, client.bottom - sc(22, scale), client.right - pad, client.bottom - sc(6, scale)),
+                        pal.text_muted.to_colorref(),
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    );
+                }
+                1 => {
+                    let mut y = sc(52, scale);
+                    let row_h = sc(30, scale);
+                    if self.cfg.todos.is_empty() {
+                        draw_label(
+                            hdc,
+                            f.small,
+                            "No tasks yet. Type below and click +.",
+                            mk_rect(pad, y + sc(32, scale), client.right - pad, y + sc(72, scale)),
+                            pal.text_muted.to_colorref(),
+                            DT_CENTER.0 | DT_WORDBREAK.0,
+                        );
+                    } else {
+                        for (i, item) in self.cfg.todos.iter().take(MAX_VISIBLE_TODOS).enumerate() {
+                            let chk = mk_rect(pad, y + sc(6, scale), pad + sc(16, scale), y + sc(22, scale));
+                            draw_rounded_box(
+                                hdc,
+                                chk,
+                                if pal.chamfer { 0 } else { sc(4, scale) },
+                                if item.done { pal.done.to_colorref() } else { pal.input.to_colorref() },
+                                if item.done { pal.done.to_colorref() } else { pal.border.to_colorref() },
+                                1,
+                            );
+                            if item.done {
+                                draw_label(hdc, f.badge, "✓", chk, pal.bg.to_colorref(), DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                            }
+                            let del_r = mk_rect(client.right - pad - sc(20, scale), y + sc(3, scale), client.right - pad, y + sc(25, scale));
+                            draw_label(
+                                hdc,
+                                f.small,
+                                &item.text,
+                                mk_rect(pad + sc(24, scale), y, del_r.left - sc(4, scale), y + row_h - sc(2, scale)),
+                                if item.done { pal.text_muted.to_colorref() } else { pal.text.to_colorref() },
+                                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                            );
+                            draw_label(hdc, f.small, "×", del_r, pal.text_muted.to_colorref(), DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                            self.desk_hits.push(RectHit { rect: mk_rect(pad, y, del_r.left - sc(2, scale), y + row_h), action: DeskAction::ToggleTodo(i) });
+                            self.desk_hits.push(RectHit { rect: del_r, action: DeskAction::DeleteTodo(i) });
+                            y += row_h;
+                        }
+                        if self.cfg.todos.len() > MAX_VISIBLE_TODOS {
+                            draw_label(
+                                hdc,
+                                f.badge,
+                                &format!("+{} more in OxideWall → Widgets", self.cfg.todos.len() - MAX_VISIBLE_TODOS),
+                                mk_rect(pad, y, client.right - pad, y + sc(16, scale)),
+                                pal.text_muted.to_colorref(),
+                                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            );
+                        }
+                    }
+
+                    let add_btn = mk_rect(client.right - pad - sc(30, scale), client.bottom - sc(38, scale), client.right - pad, client.bottom - sc(12, scale));
+                    draw_rounded_box(hdc, add_btn, if pal.chamfer { 0 } else { sc(6, scale) }, pal.accent.to_colorref(), pal.accent.to_colorref(), 1);
+                    draw_label(hdc, f.title, "+", add_btn, on_accent, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    self.desk_hits.push(RectHit { rect: add_btn, action: DeskAction::AddTodo });
+                }
+                _ => {
+                    let is_break = self.pomo.is_break;
+                    let accent = if is_break { pal.done } else { pal.accent };
+                    let total_secs = (if is_break {
+                        self.cfg.break_minutes
+                    } else {
+                        self.cfg.pomodoro_minutes
+                    }
+                    .max(1))
+                        * 60;
+                    let rem = self.pomo.remaining_secs.min(total_secs);
+                    let done_frac = 1.0 - (rem as f32 / total_secs as f32);
+
+                    let ring_cx = client.right / 2;
+                    let ring_cy = sc(122, scale);
+                    let ring_d = sc(134, scale);
+                    let scan = if pal.scanlines {
+                        let line_col = if style == WidgetStyle::Cyber {
+                            Rgb::new(12, 22, 34)
+                        } else {
+                            Rgb::new(28, 20, 12)
+                        };
+                        Some((line_col, sc(4, scale).max(3)))
+                    } else {
+                        None
+                    };
+                    let desk_track = if pal.minimal || pal.mond {
+                        Rgb::new(56, 62, 76)
+                    } else {
+                        pal.track
+                    };
+                    draw_desk_aa_ring(
+                        hdc,
+                        ring_cx,
+                        ring_cy,
+                        ring_d,
+                        if pal.minimal || pal.mond { 3.5 * scale } else { 6.5 * scale },
+                        done_frac,
+                        pal.bg,
+                        pal.bg2,
+                        client.bottom,
+                        pal.gradient_bg,
+                        desk_track,
+                        accent,
+                        pal.segmented,
+                        scan,
+                    );
+
+                    draw_label(
+                        hdc,
+                        f.time_md,
+                        &format_mm_ss(rem),
+                        mk_rect(ring_cx - sc(54, scale), ring_cy - sc(20, scale), ring_cx + sc(54, scale), ring_cy + sc(12, scale)),
+                        pal.text.to_colorref(),
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    );
+                    draw_label(
+                        hdc,
+                        f.badge,
+                        self.pomo.done_banner.unwrap_or(if is_break { "BREAK" } else { "FOCUS" }),
+                        mk_rect(ring_cx - sc(54, scale), ring_cy + sc(12, scale), ring_cx + sc(54, scale), ring_cy + sc(28, scale)),
+                        accent.to_colorref(),
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    );
+
+                    let pill_y = sc(194, scale);
+                    let pill_h = sc(20, scale);
+                    let pill_w = sc(62, scale);
+                    let mx = (client.right - (pill_w * 2 + sc(6, scale))) / 2;
+                    let focus_r = mk_rect(mx, pill_y, mx + pill_w, pill_y + pill_h);
+                    let break_r = mk_rect(mx + pill_w + sc(6, scale), pill_y, mx + pill_w * 2 + sc(6, scale), pill_y + pill_h);
+                    draw_rounded_box(hdc, focus_r, sc(6, scale), if !is_break { pal.surface.to_colorref() } else { pal.bg.to_colorref() }, if !is_break { pal.accent.to_colorref() } else { pal.border.to_colorref() }, 1);
+                    draw_rounded_box(hdc, break_r, sc(6, scale), if is_break { pal.surface.to_colorref() } else { pal.bg.to_colorref() }, if is_break { pal.done.to_colorref() } else { pal.border.to_colorref() }, 1);
+                    draw_label(hdc, f.badge, "Focus", focus_r, if !is_break { pal.text.to_colorref() } else { pal.text_muted.to_colorref() }, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    draw_label(hdc, f.badge, "Break", break_r, if is_break { pal.text.to_colorref() } else { pal.text_muted.to_colorref() }, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    self.desk_hits.push(RectHit { rect: focus_r, action: DeskAction::PomodoroMode(false) });
+                    self.desk_hits.push(RectHit { rect: break_r, action: DeskAction::PomodoroMode(true) });
+
+                    let btn_y = client.bottom - sc(40, scale);
+                    let btn_h = sc(28, scale);
+                    let gap = sc(8, scale);
+                    let main_w = sc(126, scale);
+                    let reset_w = sc(78, scale);
+                    let start_x = (client.right - (main_w + gap + reset_w)) / 2;
+                    let start_r = mk_rect(start_x, btn_y, start_x + main_w, btn_y + btn_h);
+                    let reset_r = mk_rect(start_r.right + gap, btn_y, start_r.right + gap + reset_w, btn_y + btn_h);
+                    let btn_fg = if accent.luminance() > 145.0 {
+                        Rgb::new(14, 16, 22).to_colorref()
+                    } else {
+                        Rgb::new(250, 252, 255).to_colorref()
+                    };
+                    draw_rounded_box(hdc, start_r, if pal.chamfer { 0 } else { sc(7, scale) }, accent.to_colorref(), accent.to_colorref(), 1);
+                    draw_label(hdc, f.body, if self.pomo.running { "Pause" } else { "Start" }, start_r, btn_fg, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    draw_rounded_box(hdc, reset_r, if pal.chamfer { 0 } else { sc(7, scale) }, pal.surface.to_colorref(), pal.border.to_colorref(), 1);
+                    draw_label(hdc, f.body, "Reset", reset_r, pal.text_sec.to_colorref(), DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    self.desk_hits.push(RectHit { rect: start_r, action: DeskAction::PomodoroStartPause });
+                    self.desk_hits.push(RectHit { rect: reset_r, action: DeskAction::PomodoroReset });
+                }
+            }
+        }
+    }
+
+    fn handle_media_click(&self, x: i32, y: i32) {
+        if let Some(hit) = self.media_hits.iter().find(|h| pt_in_rect(&h.rect, x, y)) {
+            (self.on_media_cmd)(hit.cmd);
+        }
+    }
+
+    fn paint_note(&mut self, hdc: HDC, client: &RECT) {
+        let style = self.style_for(WidgetKind::Note);
+        let pal = self.palette_for_kind(WidgetKind::Note);
+        let scale = self.eff_scale_for(WidgetKind::Note);
+        let _ = self.ensure_fonts(WidgetKind::Note);
+        let f = &self.font_slots[WidgetKind::Note.idx()].as_ref().unwrap().fonts;
+        unsafe {
+            self.paint_card_frame(hdc, client, &pal, style, scale);
+            let pad = sc(12, scale);
+            let title = if self.cfg.edit_mode {
+                "NOTE · DRAG"
+            } else {
+                match style {
+                    WidgetStyle::Cyber => "// QUICK_NOTE",
+                    WidgetStyle::Retro => "[ NOTE.TXT ]",
+                    WidgetStyle::Mond => "NOTES",
+                    _ => "Quick Note",
+                }
+            };
+            draw_label(
+                hdc,
+                f.badge,
+                title,
+                mk_rect(pad, sc(8, scale), client.right - pad, sc(26, scale)),
+                if self.cfg.edit_mode { Rgb::new(232, 106, 31).to_colorref() } else { pal.accent.to_colorref() },
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+            );
+            draw_line(hdc, pad, sc(27, scale), client.right - pad, sc(27, scale), pal.border.to_colorref(), 1);
+            if self.cfg.edit_mode {
+                draw_label(
+                    hdc,
+                    f.body,
+                    "Drag anywhere to move\nClick Done dragging when set",
+                    mk_rect(pad, sc(70, scale), client.right - pad, client.bottom - pad),
+                    Rgb::new(232, 106, 31).to_colorref(),
+                    DT_CENTER.0 | DT_WORDBREAK.0,
+                );
+                return;
+            }
+            draw_label(
+                hdc,
+                f.badge,
+                if style == WidgetStyle::Retro { "SYNC: LOCAL" } else { "Auto-saved locally" },
+                mk_rect(pad, client.bottom - sc(20, scale), client.right - pad, client.bottom - sc(5, scale)),
+                pal.text_muted.to_colorref(),
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+            );
+        }
+    }
+
+    fn paint_todo(&mut self, hdc: HDC, client: &RECT) {
+        let style = self.style_for(WidgetKind::Todo);
+        let pal = self.palette_for_kind(WidgetKind::Todo);
+        let scale = self.eff_scale_for(WidgetKind::Todo);
+        let _ = self.ensure_fonts(WidgetKind::Todo);
+        let f = &self.font_slots[WidgetKind::Todo.idx()].as_ref().unwrap().fonts;
+        self.todo_hits.clear();
+        unsafe {
+            self.paint_card_frame(hdc, client, &pal, style, scale);
+            let pad = sc(12, scale);
+            let title = if self.cfg.edit_mode {
+                "TO-DO · DRAG"
+            } else {
+                match style {
+                    WidgetStyle::Cyber => "// TASK_LIST",
+                    WidgetStyle::Retro => "[ TODO.LST ]",
+                    WidgetStyle::Mond => "TO-DO",
+                    _ => "To-Do",
+                }
+            };
+            draw_label(
+                hdc,
+                f.badge,
+                title,
+                mk_rect(pad, sc(8, scale), client.right - sc(64, scale), sc(26, scale)),
+                if self.cfg.edit_mode { Rgb::new(232, 106, 31).to_colorref() } else { pal.accent.to_colorref() },
+                DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+            );
+            let done_n = self.cfg.todos.iter().filter(|t| t.done).count();
+            draw_label(
+                hdc,
+                f.badge,
+                &format!("{done_n}/{}", self.cfg.todos.len()),
+                mk_rect(client.right - sc(64, scale), sc(8, scale), client.right - pad, sc(26, scale)),
+                pal.text_muted.to_colorref(),
+                DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+            );
+            draw_line(hdc, pad, sc(27, scale), client.right - pad, sc(27, scale), pal.border.to_colorref(), 1);
+            if self.cfg.edit_mode {
+                draw_label(
+                    hdc,
+                    f.body,
+                    "Drag anywhere to move\nClick Done dragging when set",
+                    mk_rect(pad, sc(84, scale), client.right - pad, client.bottom - pad),
+                    Rgb::new(232, 106, 31).to_colorref(),
+                    DT_CENTER.0 | DT_WORDBREAK.0,
+                );
+                return;
+            }
+            let mut y = sc(34, scale);
+            let row_h = sc(30, scale);
+            if self.cfg.todos.is_empty() {
+                draw_label(
+                    hdc,
+                    f.small,
+                    "No tasks yet. Type below and click +.",
+                    mk_rect(pad, y + sc(32, scale), client.right - pad, y + sc(72, scale)),
+                    pal.text_muted.to_colorref(),
+                    DT_CENTER.0 | DT_WORDBREAK.0,
+                );
+            } else {
+                for (i, item) in self.cfg.todos.iter().take(MAX_VISIBLE_TODOS).enumerate() {
+                    let chk = mk_rect(pad, y + sc(6, scale), pad + sc(16, scale), y + sc(22, scale));
+                    draw_rounded_box(
+                        hdc,
+                        chk,
+                        if pal.chamfer { 0 } else { sc(4, scale) },
+                        if item.done { pal.done.to_colorref() } else { pal.input.to_colorref() },
+                        if item.done { pal.done.to_colorref() } else { pal.border.to_colorref() },
+                        1,
+                    );
+                    if item.done {
+                        draw_label(hdc, f.badge, "✓", chk, pal.bg.to_colorref(), DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    }
+                    let del_r = mk_rect(client.right - pad - sc(20, scale), y + sc(3, scale), client.right - pad, y + sc(25, scale));
+                    draw_label(
+                        hdc,
+                        f.small,
+                        &item.text,
+                        mk_rect(pad + sc(24, scale), y, del_r.left - sc(4, scale), y + row_h - sc(2, scale)),
+                        if item.done { pal.text_muted.to_colorref() } else { pal.text.to_colorref() },
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+                    );
+                    draw_label(hdc, f.small, "×", del_r, pal.text_muted.to_colorref(), DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+                    self.todo_hits.push(RectHit { rect: mk_rect(pad, y, del_r.left - sc(2, scale), y + row_h), action: DeskAction::ToggleTodo(i) });
+                    self.todo_hits.push(RectHit { rect: del_r, action: DeskAction::DeleteTodo(i) });
+                    y += row_h;
+                }
+            }
+            let on_accent = if pal.accent.luminance() > 145.0 {
+                Rgb::new(14, 16, 22).to_colorref()
+            } else {
+                Rgb::new(250, 252, 255).to_colorref()
+            };
+            let add_btn = mk_rect(client.right - pad - sc(30, scale), client.bottom - sc(38, scale), client.right - pad, client.bottom - sc(12, scale));
+            draw_rounded_box(hdc, add_btn, if pal.chamfer { 0 } else { sc(6, scale) }, pal.accent.to_colorref(), pal.accent.to_colorref(), 1);
+            draw_label(hdc, f.title, "+", add_btn, on_accent, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0);
+            self.todo_hits.push(RectHit { rect: add_btn, action: DeskAction::AddTodo });
+        }
+    }
+
+    fn apply_desk_action(&mut self, action: DeskAction, from_standalone_todo: bool) {
+        match action {
+            DeskAction::SwitchTab(tab) => {
+                self.cfg.desk_tab = tab.min(2);
+                self.sync_desk_controls();
+                self.notify_save();
+            }
+            DeskAction::ToggleTodo(idx) => {
+                if let Some(item) = self.cfg.todos.get_mut(idx) {
+                    item.done = !item.done;
+                    self.notify_save();
+                }
+            }
+            DeskAction::DeleteTodo(idx) => {
+                if idx < self.cfg.todos.len() {
+                    self.cfg.todos.remove(idx);
+                    self.notify_save();
+                }
+            }
+            DeskAction::AddTodo => unsafe {
+                let edit = if from_standalone_todo {
+                    self.standalone_todo_edit
+                } else {
+                    self.todo_edit
+                };
+                let text = read_edit_text(edit).trim().to_string();
+                if !text.is_empty() && self.cfg.todos.len() < MAX_TODO_ITEMS {
+                    self.cfg.todos.push(TodoItem {
+                        text: text.chars().take(120).collect(),
+                        done: false,
+                    });
+                    let empty = to_wide("");
+                    let _ = SetWindowTextW(edit, PCWSTR(empty.as_ptr()));
+                    self.notify_save();
+                }
+            },
+            DeskAction::PomodoroStartPause => {
+                self.pomo.done_banner = None;
+                self.pomo.running = !self.pomo.running;
+                self.pomo.last_tick = if self.pomo.running {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+            }
+            DeskAction::PomodoroReset => {
+                self.pomo.running = false;
+                self.pomo.last_tick = None;
+                self.pomo.done_banner = None;
+                self.pomo.remaining_secs = (if self.pomo.is_break {
+                    self.cfg.break_minutes
+                } else {
+                    self.cfg.pomodoro_minutes
+                }
+                .max(1))
+                    * 60;
+            }
+            DeskAction::PomodoroMode(is_break) => {
+                self.pomo.is_break = is_break;
+                self.pomo.running = false;
+                self.pomo.last_tick = None;
+                self.pomo.done_banner = None;
+                self.pomo.remaining_secs = (if is_break {
+                    self.cfg.break_minutes
+                } else {
+                    self.cfg.pomodoro_minutes
+                }
+                .max(1))
+                    * 60;
+            }
+        }
+        unsafe {
+            if !self.desk_hwnd.is_invalid() && self.cfg.desk.enabled {
+                let _ = InvalidateRect(self.desk_hwnd, None, false);
+            }
+            if !self.todo_hwnd.is_invalid() && self.cfg.todo.enabled {
+                let _ = InvalidateRect(self.todo_hwnd, None, false);
+            }
+        }
+        if self.cfg.pomodoro.enabled {
+            self.render_layered(WidgetKind::Pomodoro, None);
+        }
+    }
+
+    fn handle_desk_click(&mut self, x: i32, y: i32) {
+        if let Some(action) = self.desk_hits.iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.action) {
+            self.apply_desk_action(action, false);
+        }
+    }
+
+    fn handle_todo_click(&mut self, x: i32, y: i32) {
+        if let Some(action) = self.todo_hits.iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.action) {
+            self.apply_desk_action(action, true);
+        }
+    }
+
+    fn handle_pomo_click(&mut self, x: i32, y: i32) {
+        if let Some(action) = self.pomo_hits.iter().find(|h| pt_in_rect(&h.rect, x, y)).map(|h| h.action) {
+            self.apply_desk_action(action, false);
+        }
+    }
+
+    fn handle_dock_click(&self, x: i32, y: i32) {
+        if let Some(hit) = self.dock_hits.iter().find(|h| pt_in_rect(&h.rect, x, y)) {
+            launch_shortcut(&hit.path);
+        }
+    }
+}
+
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowCtx;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ctx = &*ptr;
+    let shared = &mut *ctx.shared;
+    let kind = ctx.kind;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => {
+            if matches!(kind, WidgetKind::Desk | WidgetKind::Note | WidgetKind::Todo)
+                && !shared.cfg.edit_mode
+            {
+                LRESULT(MA_ACTIVATE as isize)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_WINDOWPOSCHANGING => {
+            let wp = lparam.0 as *mut WINDOWPOS;
+            if !wp.is_null() {
+                (*wp).hwndInsertAfter = HWND_BOTTOM;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCHITTEST => {
+            if shared.cfg.edit_mode {
+                LRESULT(HTCAPTION as isize)
+            } else {
+                LRESULT(HTCLIENT as isize)
+            }
+        }
+        WM_MOVING => {
+            if shared.cfg.edit_mode && shared.cfg.snap_to_grid {
+                let r = lparam.0 as *mut RECT;
+                if !r.is_null() {
+                    let rw = (*r).right - (*r).left;
+                    let rh = (*r).bottom - (*r).top;
+                    let nx = (((*r).left as f32 / GRID_SIZE as f32).round() as i32) * GRID_SIZE;
+                    let ny = (((*r).top as f32 / GRID_SIZE as f32).round() as i32) * GRID_SIZE;
+                    (*r).left = nx;
+                    (*r).top = ny;
+                    (*r).right = nx + rw;
+                    (*r).bottom = ny + rh;
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                match kind {
+                    WidgetKind::Clock => {
+                        shared.cfg.clock.x = r.left;
+                        shared.cfg.clock.y = r.top;
+                    }
+                    WidgetKind::SysMon => {
+                        shared.cfg.sysmon.x = r.left;
+                        shared.cfg.sysmon.y = r.top;
+                    }
+                    WidgetKind::Media => {
+                        shared.cfg.media.x = r.left;
+                        shared.cfg.media.y = r.top;
+                    }
+                    WidgetKind::Visualizer => {
+                        shared.cfg.visualizer.x = r.left;
+                        shared.cfg.visualizer.y = r.top;
+                    }
+                    WidgetKind::Desk => {
+                        shared.cfg.desk.x = r.left;
+                        shared.cfg.desk.y = r.top;
+                    }
+                    WidgetKind::Note => {
+                        shared.cfg.note.x = r.left;
+                        shared.cfg.note.y = r.top;
+                    }
+                    WidgetKind::Todo => {
+                        shared.cfg.todo.x = r.left;
+                        shared.cfg.todo.y = r.top;
+                    }
+                    WidgetKind::Pomodoro => {
+                        shared.cfg.pomodoro.x = r.left;
+                        shared.cfg.pomodoro.y = r.top;
+                    }
+                    WidgetKind::Network => {
+                        shared.cfg.network.x = r.left;
+                        shared.cfg.network.y = r.top;
+                    }
+                    WidgetKind::Gpu => {
+                        shared.cfg.gpu.x = r.left;
+                        shared.cfg.gpu.y = r.top;
+                    }
+                    WidgetKind::Dock => {
+                        shared.cfg.dock.x = r.left;
+                        shared.cfg.dock.y = r.top;
+                    }
+                    WidgetKind::Photo => {
+                        shared.cfg.photo.x = r.left;
+                        shared.cfg.photo.y = r.top;
+                    }
+                }
+                shared.notify_save();
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !shared.cfg.edit_mode {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                match kind {
+                    WidgetKind::Media => shared.handle_media_click(x, y),
+                    WidgetKind::Desk => shared.handle_desk_click(x, y),
+                    WidgetKind::Todo => shared.handle_todo_click(x, y),
+                    WidgetKind::Pomodoro => shared.handle_pomo_click(x, y),
+                    WidgetKind::Dock => shared.handle_dock_click(x, y),
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let brush = match kind {
+                WidgetKind::Note => shared.note_brush,
+                WidgetKind::Todo => shared.todo_brush,
+                _ => shared.desk_brush,
+            };
+            let pal = shared.palette_for_kind(kind);
+            let hdc = HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, pal.text.to_colorref());
+            SetBkColor(hdc, pal.input.to_colorref());
+            LRESULT(brush.0 as isize)
+        }
+        WM_COMMAND => {
+            if !shared.syncing_note_text {
+                let id = (wparam.0 & 0xFFFF) as usize;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                let is_note_edit = (kind == WidgetKind::Desk && id == EDIT_NOTE_ID)
+                    || (kind == WidgetKind::Note && id == EDIT_STANDALONE_NOTE_ID);
+                if is_note_edit && (code == EN_CHANGE || code == EN_KILLFOCUS) {
+                    let src_edit = if kind == WidgetKind::Note {
+                        shared.standalone_note_edit
+                    } else {
+                        shared.note_edit
+                    };
+                    let other_edit = if kind == WidgetKind::Note {
+                        shared.note_edit
+                    } else {
+                        shared.standalone_note_edit
+                    };
+                    let raw = read_edit_text(src_edit).replace("\r\n", "\n");
+                    let trimmed: String = raw.chars().take(MAX_NOTE_CHARS).collect();
+                    if trimmed != shared.cfg.note_text {
+                        shared.cfg.note_text = trimmed.clone();
+                        if !other_edit.is_invalid() {
+                            shared.syncing_note_text = true;
+                            let wide = to_wide(&trimmed.replace('\n', "\r\n"));
+                            let _ = SetWindowTextW(other_edit, PCWSTR(wide.as_ptr()));
+                            shared.syncing_note_text = false;
+                        }
+                        shared.notify_save();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if matches!(kind, WidgetKind::Desk | WidgetKind::Note | WidgetKind::Todo) {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let w = (client.right - client.left).max(1);
+                let h = (client.bottom - client.top).max(1);
+                let mem_dc = CreateCompatibleDC(hdc);
+                if !mem_dc.is_invalid() {
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !bmp.is_invalid() {
+                        let old_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+                        match kind {
+                            WidgetKind::Desk => shared.paint_desk(mem_dc, &client),
+                            WidgetKind::Note => shared.paint_note(mem_dc, &client),
+                            WidgetKind::Todo => shared.paint_todo(mem_dc, &client),
+                            _ => {}
+                        }
+                        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                        let _ = SelectObject(mem_dc, old_bmp);
+                        let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    }
+                    let _ = DeleteDC(mem_dc);
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn create_widget_window(
+    title: PCWSTR,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    click_through: bool,
+    ctx_ptr: *mut WindowCtx,
+) -> Result<HWND, String> {
+    let hinstance = GetModuleHandleW(None).unwrap_or_default();
+    let mut ex = WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+    if click_through {
+        ex |= WS_EX_TRANSPARENT.0;
+    }
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(ex),
+        WIDGET_CLASS_NAME,
+        title,
+        WS_POPUP,
+        x,
+        y,
+        w,
+        h,
+        HWND::default(),
+        None,
+        hinstance,
+        None,
+    )
+    .map_err(|e| format!("failed to create widget window: {e}"))?;
+
+    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_BOTTOM,
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
+    );
+    Ok(hwnd)
+}
+
+impl WidgetManager {
+    pub fn new(
+        control_hwnd: HWND,
+        cfg: &WidgetsConfig,
+        on_media_cmd: impl Fn(MediaCommand) + 'static,
+    ) -> Result<Self, String> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(widget_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: WIDGET_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let dpi_scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 2.5);
+            let desk_style = cfg.effective_style(&cfg.desk);
+            let desk_font = cfg.effective_font(&cfg.desk);
+            let desk_pal = palette_for(desk_style, cfg.effective_accent(&cfg.desk));
+            let desk_brush = CreateSolidBrush(desk_pal.input.to_colorref());
+            let note_style = cfg.effective_style(&cfg.note);
+            let note_font = cfg.effective_font(&cfg.note);
+            let note_pal = palette_for(note_style, cfg.effective_accent(&cfg.note));
+            let note_brush = CreateSolidBrush(note_pal.input.to_colorref());
+            let todo_style = cfg.effective_style(&cfg.todo);
+            let todo_font = cfg.effective_font(&cfg.todo);
+            let todo_pal = palette_for(todo_style, cfg.effective_accent(&cfg.todo));
+            let todo_brush = CreateSolidBrush(todo_pal.input.to_colorref());
+            let scratch_dc = CreateCompatibleDC(HDC::default());
+
+            let mut shared = Box::new(WidgetShared {
+                control_hwnd,
+                dpi_scale,
+                cfg: cfg.clone(),
+                dirty_config: false,
+                desk_brush,
+                applied_desk_style: desk_style,
+                applied_desk_font: desk_font,
+                applied_note_style: note_style,
+                applied_note_font: note_font,
+                applied_todo_style: todo_style,
+                applied_todo_font: todo_font,
+                font_slots: [
+                    None, None, None, None, None, None, None, None, None, None, None, None,
+                ],
+                cpu_prev: None,
+                cpu_pct: 0,
+                ram_pct: 0,
+                ram_used_gb: 0.0,
+                ram_total_gb: 0.0,
+                drives: Vec::new(),
+                drive_tick_counter: 0,
+                net: NetworkSampler::default(),
+                gpu: GpuSampler::new(),
+                photo_cache: None,
+                media: MediaSnapshot::default(),
+                media_hits: Vec::new(),
+                on_media_cmd: Box::new(on_media_cmd),
+                spectrum: AudioSpectrum::default(),
+                pomo: PomodoroState {
+                    running: false,
+                    is_break: false,
+                    remaining_secs: cfg.pomodoro_minutes.max(1) * 60,
+                    last_tick: None,
+                    done_banner: None,
+                },
+                clock_hwnd: HWND::default(),
+                sysmon_hwnd: HWND::default(),
+                media_hwnd: HWND::default(),
+                visualizer_hwnd: HWND::default(),
+                desk_hwnd: HWND::default(),
+                note_hwnd: HWND::default(),
+                todo_hwnd: HWND::default(),
+                pomo_hwnd: HWND::default(),
+                network_hwnd: HWND::default(),
+                gpu_hwnd: HWND::default(),
+                dock_hwnd: HWND::default(),
+                photo_hwnd: HWND::default(),
+                note_edit: HWND::default(),
+                todo_edit: HWND::default(),
+                standalone_note_edit: HWND::default(),
+                standalone_todo_edit: HWND::default(),
+                note_brush,
+                todo_brush,
+                desk_hits: Vec::new(),
+                todo_hits: Vec::new(),
+                pomo_hits: Vec::new(),
+                dock_hits: Vec::new(),
+                syncing_note_text: false,
+                scratch_dc,
+            });
+            shared.sample_system_stats();
+            shared.net.sample();
+
+            let shared_ptr: *mut WidgetShared = &mut *shared;
+            let mut clock_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Clock,
+                shared: shared_ptr,
+            });
+            let mut sysmon_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::SysMon,
+                shared: shared_ptr,
+            });
+            let mut media_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Media,
+                shared: shared_ptr,
+            });
+            let mut vis_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Visualizer,
+                shared: shared_ptr,
+            });
+            let mut desk_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Desk,
+                shared: shared_ptr,
+            });
+            let mut note_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Note,
+                shared: shared_ptr,
+            });
+            let mut todo_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Todo,
+                shared: shared_ptr,
+            });
+            let mut pomo_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Pomodoro,
+                shared: shared_ptr,
+            });
+            let mut net_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Network,
+                shared: shared_ptr,
+            });
+            let mut gpu_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Gpu,
+                shared: shared_ptr,
+            });
+            let mut dock_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Dock,
+                shared: shared_ptr,
+            });
+            let mut photo_ctx = Box::new(WindowCtx {
+                kind: WidgetKind::Photo,
+                shared: shared_ptr,
+            });
+
+            let eff_c = shared.eff_scale_for(WidgetKind::Clock);
+            let eff_s = shared.eff_scale_for(WidgetKind::SysMon);
+            let eff_m = shared.eff_scale_for(WidgetKind::Media);
+            let eff_v = shared.eff_scale_for(WidgetKind::Visualizer);
+            let eff_d = shared.eff_scale_for(WidgetKind::Desk);
+            let eff_n = shared.eff_scale_for(WidgetKind::Note);
+            let eff_t = shared.eff_scale_for(WidgetKind::Todo);
+            let eff_p = shared.eff_scale_for(WidgetKind::Pomodoro);
+            let eff_net = shared.eff_scale_for(WidgetKind::Network);
+            let eff_gpu = shared.eff_scale_for(WidgetKind::Gpu);
+            let eff_dock = shared.eff_scale_for(WidgetKind::Dock);
+            let eff_ph = shared.eff_scale_for(WidgetKind::Photo);
+            let (cw, ch) = base_size(WidgetKind::Clock, cfg.effective_style(&cfg.clock));
+            let (sw, sh) = base_size_for_drives(
+                WidgetKind::SysMon,
+                cfg.effective_style(&cfg.sysmon),
+                cfg.visualizer_mode,
+                shared.drives.len(),
+            );
+            let (mw, mh) = base_size(WidgetKind::Media, cfg.effective_style(&cfg.media));
+            let (vw, vh) = base_size_for(
+                WidgetKind::Visualizer,
+                cfg.effective_style(&cfg.visualizer),
+                cfg.visualizer_mode,
+            );
+            let (dw, dh) = base_size(WidgetKind::Desk, desk_style);
+            let (nw, nh) = base_size(WidgetKind::Note, note_style);
+            let (tw, th) = base_size(WidgetKind::Todo, todo_style);
+            let (pw, ph) = base_size(WidgetKind::Pomodoro, cfg.effective_style(&cfg.pomodoro));
+            let (net_w, net_h) = base_size(WidgetKind::Network, cfg.effective_style(&cfg.network));
+            let (gpu_w, gpu_h) = base_size(WidgetKind::Gpu, cfg.effective_style(&cfg.gpu));
+            let (dock_w, dock_h) = base_size_for_state(
+                WidgetKind::Dock,
+                cfg.effective_style(&cfg.dock),
+                cfg.visualizer_mode,
+                shared.drives.len(),
+                cfg.dock_items.len(),
+            );
+            let (ph_w, ph_h) = base_size(WidgetKind::Photo, cfg.effective_style(&cfg.photo));
+            let click_through = !cfg.edit_mode;
+
+            shared.clock_hwnd = create_widget_window(
+                w!("OxideWallClockWidget"),
+                cfg.clock.x,
+                cfg.clock.y,
+                sc(cw, eff_c),
+                sc(ch, eff_c),
+                click_through,
+                &mut *clock_ctx,
+            )?;
+            shared.sysmon_hwnd = create_widget_window(
+                w!("OxideWallSysMonWidget"),
+                cfg.sysmon.x,
+                cfg.sysmon.y,
+                sc(sw, eff_s),
+                sc(sh, eff_s),
+                click_through,
+                &mut *sysmon_ctx,
+            )?;
+            shared.media_hwnd = create_widget_window(
+                w!("OxideWallMediaWidget"),
+                cfg.media.x,
+                cfg.media.y,
+                sc(mw, eff_m),
+                sc(mh, eff_m),
+                false,
+                &mut *media_ctx,
+            )?;
+            shared.visualizer_hwnd = create_widget_window(
+                w!("OxideWallVisualizerWidget"),
+                cfg.visualizer.x,
+                cfg.visualizer.y,
+                sc(vw, eff_v),
+                sc(vh, eff_v),
+                click_through,
+                &mut *vis_ctx,
+            )?;
+            shared.desk_hwnd = create_widget_window(
+                w!("OxideWallDeskWidget"),
+                cfg.desk.x,
+                cfg.desk.y,
+                sc(dw, eff_d),
+                sc(dh, eff_d),
+                false,
+                &mut *desk_ctx,
+            )?;
+            shared.note_hwnd = create_widget_window(
+                w!("OxideWallNoteWidget"),
+                cfg.note.x,
+                cfg.note.y,
+                sc(nw, eff_n),
+                sc(nh, eff_n),
+                false,
+                &mut *note_ctx,
+            )?;
+            shared.todo_hwnd = create_widget_window(
+                w!("OxideWallTodoWidget"),
+                cfg.todo.x,
+                cfg.todo.y,
+                sc(tw, eff_t),
+                sc(th, eff_t),
+                false,
+                &mut *todo_ctx,
+            )?;
+            shared.pomo_hwnd = create_widget_window(
+                w!("OxideWallPomodoroWidget"),
+                cfg.pomodoro.x,
+                cfg.pomodoro.y,
+                sc(pw, eff_p),
+                sc(ph, eff_p),
+                false,
+                &mut *pomo_ctx,
+            )?;
+            shared.network_hwnd = create_widget_window(
+                w!("OxideWallNetworkWidget"),
+                cfg.network.x,
+                cfg.network.y,
+                sc(net_w, eff_net),
+                sc(net_h, eff_net),
+                click_through,
+                &mut *net_ctx,
+            )?;
+            shared.gpu_hwnd = create_widget_window(
+                w!("OxideWallGpuWidget"),
+                cfg.gpu.x,
+                cfg.gpu.y,
+                sc(gpu_w, eff_gpu),
+                sc(gpu_h, eff_gpu),
+                click_through,
+                &mut *gpu_ctx,
+            )?;
+            shared.dock_hwnd = create_widget_window(
+                w!("OxideWallDockWidget"),
+                cfg.dock.x,
+                cfg.dock.y,
+                sc(dock_w, eff_dock),
+                sc(dock_h, eff_dock),
+                false,
+                &mut *dock_ctx,
+            )?;
+            shared.photo_hwnd = create_widget_window(
+                w!("OxideWallPhotoWidget"),
+                cfg.photo.x,
+                cfg.photo.y,
+                sc(ph_w, eff_ph),
+                sc(ph_h, eff_ph),
+                click_through,
+                &mut *photo_ctx,
+            )?;
+
+            let pad = sc(12, eff_d);
+            let note_edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WINDOW_STYLE(
+                    WS_CHILD.0 | WS_BORDER.0 | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                ),
+                pad,
+                sc(52, eff_d),
+                sc(dw, eff_d) - pad * 2,
+                sc(dh, eff_d) - sc(80, eff_d),
+                shared.desk_hwnd,
+                HMENU(EDIT_NOTE_ID as *mut _),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
+            shared.note_edit = note_edit;
+
+            let todo_edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_BORDER.0 | ES_AUTOHSCROLL),
+                pad,
+                sc(dh, eff_d) - sc(38, eff_d),
+                sc(dw, eff_d) - pad * 2 - sc(36, eff_d),
+                sc(26, eff_d),
+                shared.desk_hwnd,
+                HMENU(EDIT_TODO_ID as *mut _),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
+            shared.todo_edit = todo_edit;
+
+            let n_pad = sc(12, eff_n);
+            shared.standalone_note_edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WINDOW_STYLE(
+                    WS_CHILD.0 | WS_BORDER.0 | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                ),
+                n_pad,
+                sc(32, eff_n),
+                sc(nw, eff_n) - n_pad * 2,
+                sc(nh, eff_n) - sc(56, eff_n),
+                shared.note_hwnd,
+                HMENU(EDIT_STANDALONE_NOTE_ID as *mut _),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
+
+            let t_pad = sc(12, eff_t);
+            shared.standalone_todo_edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | WS_BORDER.0 | ES_AUTOHSCROLL),
+                t_pad,
+                sc(th, eff_t) - sc(38, eff_t),
+                sc(tw, eff_t) - t_pad * 2 - sc(36, eff_t),
+                sc(26, eff_t),
+                shared.todo_hwnd,
+                HMENU(EDIT_STANDALONE_TODO_ID as *mut _),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
+
+            let mut mgr = Self {
+                shared,
+                ctxs: vec![
+                    clock_ctx, sysmon_ctx, media_ctx, vis_ctx, desk_ctx, note_ctx, todo_ctx,
+                    pomo_ctx, net_ctx, gpu_ctx, dock_ctx, photo_ctx,
+                ],
+            };
+            mgr.apply_config(cfg);
+            Ok(mgr)
+        }
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.shared.cfg.clock.enabled
+            || self.shared.cfg.sysmon.enabled
+            || self.shared.cfg.media.enabled
+            || self.shared.cfg.visualizer.enabled
+            || self.shared.cfg.desk.enabled
+            || self.shared.cfg.note.enabled
+            || self.shared.cfg.todo.enabled
+            || self.shared.cfg.pomodoro.enabled
+            || self.shared.cfg.network.enabled
+            || self.shared.cfg.gpu.enabled
+            || self.shared.cfg.dock.enabled
+            || self.shared.cfg.photo.enabled
+    }
+
+    pub fn media_enabled(&self) -> bool {
+        self.shared.cfg.media.enabled
+    }
+
+    pub fn visualizer_enabled(&self) -> bool {
+        self.shared.cfg.visualizer.enabled
+    }
+
+    pub fn update_spectrum(&mut self, spec: AudioSpectrum) {
+        self.shared.spectrum = spec;
+        if self.shared.cfg.visualizer.enabled {
+            self.shared.render_layered(WidgetKind::Visualizer, None);
+        }
+    }
+
+    pub fn update_media(&mut self, snap: MediaSnapshot) {
+        if self.shared.media == snap {
+            return;
+        }
+        self.shared.media = snap;
+        if self.shared.cfg.media.enabled {
+            self.shared.render_layered(WidgetKind::Media, None);
+        }
+    }
+
+    pub fn take_dirty_config(&mut self) -> Option<WidgetsConfig> {
+        if self.shared.dirty_config {
+            self.shared.dirty_config = false;
+            Some(self.shared.cfg.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_config(&mut self, cfg: &WidgetsConfig) {
+        let prev_focus = self.shared.cfg.pomodoro_minutes;
+        let prev_break = self.shared.cfg.break_minutes;
+        self.shared.cfg = cfg.clone();
+        self.shared.refresh_desk_resources();
+
+        if !self.shared.pomo.running
+            && (prev_focus != cfg.pomodoro_minutes || prev_break != cfg.break_minutes)
+        {
+            self.shared.pomo.remaining_secs = (if self.shared.pomo.is_break {
+                cfg.break_minutes
+            } else {
+                cfg.pomodoro_minutes
+            }
+            .max(1))
+                * 60;
+        }
+
+        let eff_d = self.shared.eff_scale_for(WidgetKind::Desk);
+        let desk_opacity = cfg.effective_opacity(&cfg.desk);
+        let click_through = !cfg.edit_mode;
+
+        // Update UpdateLayeredWindow widgets
+        for kind in [
+            WidgetKind::Clock,
+            WidgetKind::SysMon,
+            WidgetKind::Media,
+            WidgetKind::Visualizer,
+            WidgetKind::Pomodoro,
+            WidgetKind::Network,
+            WidgetKind::Gpu,
+            WidgetKind::Dock,
+            WidgetKind::Photo,
+        ] {
+            let hwnd = self.shared.hwnd_for(kind);
+            if hwnd.is_invalid() {
+                continue;
+            }
+            let place = self.shared.placement_for(kind).clone();
+            let ct = if matches!(kind, WidgetKind::Media | WidgetKind::Pomodoro | WidgetKind::Dock) {
+                false
+            } else {
+                click_through
+            };
+            unsafe {
+                let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if ct {
+                    ex |= WS_EX_TRANSPARENT.0;
+                } else {
+                    ex &= !WS_EX_TRANSPARENT.0;
+                }
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            if place.enabled {
+                self.shared
+                    .render_layered(kind, Some(POINT { x: place.x, y: place.y }));
+            }
+            unsafe {
+                let _ = ShowWindow(
+                    hwnd,
+                    if place.enabled {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+
+        // Update Desk widget (uses SetLayeredWindowAttributes so child EDIT controls render natively)
+        let desk_hwnd = self.shared.desk_hwnd;
+        if !desk_hwnd.is_invalid() {
+            let desk_style = self.shared.style_for(WidgetKind::Desk);
+            let (bw, bh) = base_size(WidgetKind::Desk, desk_style);
+            let dw = sc(bw, eff_d);
+            let dh = sc(bh, eff_d);
+            unsafe {
+                let _ = SetLayeredWindowAttributes(desk_hwnd, COLORREF(0), desk_opacity, LWA_ALPHA);
+                apply_desk_region(desk_hwnd, dw, dh, desk_style, eff_d);
+                let _ = MoveWindow(desk_hwnd, cfg.desk.x, cfg.desk.y, dw, dh, false);
+                let _ = SetWindowPos(
+                    desk_hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                let _ = ShowWindow(
+                    desk_hwnd,
+                    if cfg.desk.enabled {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                let _ = InvalidateRect(desk_hwnd, None, false);
+            }
+            self.shared.sync_desk_controls();
+        }
+
+        // Update standalone Note & To-Do GDI widgets
+        for kind in [WidgetKind::Note, WidgetKind::Todo] {
+            let hwnd = self.shared.hwnd_for(kind);
+            if hwnd.is_invalid() {
+                continue;
+            }
+            let place = self.shared.placement_for(kind).clone();
+            let style = self.shared.style_for(kind);
+            let eff = self.shared.eff_scale_for(kind);
+            let opacity = cfg.effective_opacity(&place);
+            let (bw, bh) = base_size(kind, style);
+            let ww = sc(bw, eff);
+            let wh = sc(bh, eff);
+            unsafe {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), opacity, LWA_ALPHA);
+                apply_desk_region(hwnd, ww, wh, style, eff);
+                let _ = MoveWindow(hwnd, place.x, place.y, ww, wh, false);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+                let _ = ShowWindow(
+                    hwnd,
+                    if place.enabled {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        self.shared.sync_note_controls();
+        self.shared.sync_todo_controls();
+    }
+
+    pub fn tick(&mut self, repaint_stats: bool) {
+        let pomo_changed = self.shared.tick_pomodoro();
+        if !repaint_stats && !pomo_changed {
+            return;
+        }
+        if repaint_stats && self.shared.cfg.clock.enabled {
+            self.shared.render_layered(WidgetKind::Clock, None);
+        }
+        if repaint_stats && self.shared.cfg.sysmon.enabled {
+            self.shared.sample_system_stats();
+            self.shared.render_layered(WidgetKind::SysMon, None);
+        }
+        if repaint_stats && self.shared.cfg.network.enabled {
+            self.shared.net.sample();
+            self.shared.render_layered(WidgetKind::Network, None);
+        }
+        if repaint_stats && self.shared.cfg.gpu.enabled {
+            self.shared.gpu.sample();
+            self.shared.render_layered(WidgetKind::Gpu, None);
+        }
+        if self.shared.cfg.pomodoro.enabled && (pomo_changed || repaint_stats) {
+            self.shared.render_layered(WidgetKind::Pomodoro, None);
+        }
+        if self.shared.cfg.desk.enabled
+            && (pomo_changed || repaint_stats)
+            && self.shared.cfg.desk_tab == 2
+        {
+            unsafe {
+                let _ = InvalidateRect(self.shared.desk_hwnd, None, false);
+            }
+        }
+    }
+
+    pub fn save_into(&mut self, config: &mut Config) -> bool {
+        if let Some(w) = self.take_dirty_config() {
+            config.widgets = w;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for WidgetManager {
+    fn drop(&mut self) {
+        unsafe {
+            for hwnd in [
+                self.shared.clock_hwnd,
+                self.shared.sysmon_hwnd,
+                self.shared.media_hwnd,
+                self.shared.visualizer_hwnd,
+                self.shared.desk_hwnd,
+                self.shared.note_hwnd,
+                self.shared.todo_hwnd,
+                self.shared.pomo_hwnd,
+                self.shared.network_hwnd,
+                self.shared.gpu_hwnd,
+                self.shared.dock_hwnd,
+                self.shared.photo_hwnd,
+            ] {
+                if !hwnd.is_invalid() {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            for slot in &mut self.shared.font_slots {
+                if let Some(s) = slot.take() {
+                    delete_fonts(&s.fonts);
+                }
+            }
+            let _ = DeleteObject(HGDIOBJ(self.shared.desk_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.shared.note_brush.0));
+            let _ = DeleteObject(HGDIOBJ(self.shared.todo_brush.0));
+            if !self.shared.scratch_dc.is_invalid() {
+                let _ = DeleteDC(self.shared.scratch_dc);
+            }
+        }
+        self.ctxs.clear();
+    }
+}
+
+fn paint_visualizer_contents(
+    cv: &mut RgbaCanvas,
+    pal: &Palette,
+    style: WidgetStyle,
+    mode: VisualizerMode,
+    spec: &AudioSpectrum,
+    scale: f32,
+    edit_mode: bool,
+    header_font: Option<(HDC, HFONT)>,
+) {
+    let w = cv.w;
+    let h = cv.h;
+    match mode {
+        VisualizerMode::Bars => {
+            let show_header = !pal.frameless || edit_mode;
+            let top_pad = if show_header { sc(26, scale) } else { sc(10, scale) };
+            let bot_pad = sc(12, scale);
+            let side_pad = sc(14, scale);
+            let avail_w = (w - side_pad * 2).max(24);
+            let avail_h = (h - top_pad - bot_pad).max(16);
+            let base_y = top_pad + avail_h;
+
+            if show_header {
+                if let Some((sdc, badge_font)) = header_font {
+                    let tag = if edit_mode {
+                        "VISUALIZER · DRAG"
+                    } else {
+                        match style {
+                            WidgetStyle::Cyber => "AUDIO // SPECTRUM",
+                            WidgetStyle::Retro => "[ SPEC.24 ]",
+                            WidgetStyle::Robik => "AUDIO PULSE",
+                            WidgetStyle::Neon => "SPECTRUM",
+                            WidgetStyle::Sakura => "波形  //  SPECTRUM",
+                            WidgetStyle::Manga => "SOUND!!",
+                            WidgetStyle::Mecha => "EQ // SIGNAL",
+                            WidgetStyle::Ghibli => "RESONANCE",
+                            WidgetStyle::Vapor => "WAVEFORM",
+                            _ => "AUDIO",
+                        }
+                    };
+                    unsafe {
+                        cv.draw_alpha_text(
+                            sdc,
+                            badge_font,
+                            tag,
+                            mk_rect(side_pad, sc(6, scale), w - side_pad, sc(22, scale)),
+                            if edit_mode || pal.chamfer || pal.neon || pal.robik {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            },
+                            240,
+                            DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            if pal.mond { sc(2, scale) } else { 0 },
+                            pal.frameless,
+                        );
+                    }
+                }
+            }
+
+            let gap = sc(3, scale).max(2);
+            let bar_w = ((avail_w - gap * (NUM_SPECTRUM_BARS as i32 - 1)) / NUM_SPECTRUM_BARS as i32)
+                .max(3);
+            let used_w = bar_w * NUM_SPECTRUM_BARS as i32 + gap * (NUM_SPECTRUM_BARS as i32 - 1);
+            let start_x = (w - used_w) / 2;
+
+            if pal.mond && pal.frameless {
+                // Editorial mirrored waveform expanding from center hairline
+                let mid_y = h / 2;
+                cv.fill_rect(start_x, mid_y, start_x + used_w, mid_y + 1, pal.accent, 110);
+                for i in 0..NUM_SPECTRUM_BARS {
+                    let bx = start_x + i as i32 * (bar_w + gap);
+                    let bh = ((avail_h as f32 * 0.48) * spec.bars[i].clamp(0.0, 1.0)) as i32;
+                    let half_bh = bh.max(sc(2, scale));
+                    let c = pal.accent.mix(pal.accent2, i as f32 / (NUM_SPECTRUM_BARS - 1) as f32);
+                    cv.fill_rounded_rect(bx, mid_y - half_bh, bx + bar_w, mid_y + half_bh, 1.5, c, 235);
+                }
+            } else {
+                for i in 0..NUM_SPECTRUM_BARS {
+                    let bx = start_x + i as i32 * (bar_w + gap);
+                    let frac = spec.bars[i].clamp(0.0, 1.0);
+                    let peak_frac = spec.peaks[i].clamp(0.0, 1.0);
+                    let bh = (avail_h as f32 * frac).round() as i32;
+                    let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
+                    let top_col = if pal.robik {
+                        pal.accent3.mix(pal.accent2, t_x)
+                    } else {
+                        pal.accent.mix(pal.accent2, t_x)
+                    };
+
+                    if pal.segmented {
+                        let seg_h = sc(4, scale).max(3);
+                        let seg_gap = sc(2, scale).max(1);
+                        let max_segs = (avail_h / (seg_h + seg_gap)).max(1);
+                        let lit = (frac * max_segs as f32).round() as i32;
+                        for sg in 0..max_segs {
+                            let sy1 = base_y - sg * (seg_h + seg_gap);
+                            let sy0 = sy1 - seg_h;
+                            if sg < lit {
+                                let sc_col = pal.accent.mix(pal.accent2, sg as f32 / max_segs as f32);
+                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, sc_col, 248);
+                            } else {
+                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, pal.track, 65);
+                            }
+                        }
+                    } else {
+                        // Subtle resting baseline pill
+                        cv.fill_rounded_rect(bx, base_y - 2, bx + bar_w, base_y, 1.0, pal.track, 130);
+                        if bh > 2 {
+                            cv.fill_rounded_rect_grad(
+                                bx,
+                                base_y - bh,
+                                bx + bar_w,
+                                base_y,
+                                (bar_w as f32 * 0.35).min(3.5),
+                                top_col,
+                                pal.accent,
+                                245,
+                                false,
+                            );
+                        }
+                    }
+
+                    // Peak hold dot
+                    if peak_frac > 0.04 {
+                        let py = base_y - (avail_h as f32 * peak_frac).round() as i32;
+                        cv.fill_rect(bx, (py - 2).max(top_pad), bx + bar_w, py.max(top_pad + 2), pal.text, 230);
+                    }
+                }
+            }
+        }
+        VisualizerMode::Ring => {
+            let cx = w as f32 * 0.5;
+            let cy = h as f32 * 0.5;
+            let min_dim = w.min(h) as f32;
+            let r_in = min_dim * 0.25;
+            let r_max = min_dim * 0.21;
+            let ring_d = (r_in * 2.0).round() as i32;
+            let thick = (2.2 * scale).max(2.0);
+            cv.draw_aa_ring(
+                w / 2,
+                h / 2,
+                ring_d,
+                thick,
+                1.0,
+                pal.track,
+                if pal.frameless { 120 } else { 210 },
+                pal.accent.mix(pal.track, 0.55),
+                pal.segmented,
+            );
+            let ray_r = (2.2 * scale).max(1.8);
+            for i in 0..NUM_SPECTRUM_BARS {
+                let ang = (i as f32 / NUM_SPECTRUM_BARS as f32) * std::f32::consts::TAU
+                    - std::f32::consts::FRAC_PI_2;
+                let ca = ang.cos();
+                let sa = ang.sin();
+                let val = spec.bars[i].clamp(0.0, 1.0);
+                let len = (r_max * val).max(sc(3, scale) as f32);
+                let x0 = cx + ca * (r_in + 3.0);
+                let y0 = cy + sa * (r_in + 3.0);
+                let x1 = cx + ca * (r_in + 3.0 + len);
+                let y1 = cy + sa * (r_in + 3.0 + len);
+                let col = pal
+                    .accent
+                    .mix(pal.accent2, i as f32 / NUM_SPECTRUM_BARS as f32);
+                cv.draw_aa_capsule(x0, y0, x1, y1, ray_r, col, if val > 0.02 { 250 } else { 115 });
+
+                let peak = spec.peaks[i].clamp(0.0, 1.0);
+                if peak > 0.06 {
+                    let px = cx + ca * (r_in + 6.0 + r_max * peak);
+                    let py = cy + sa * (r_in + 6.0 + r_max * peak);
+                    cv.draw_aa_capsule(px, py, px, py, (1.5 * scale).max(1.2), pal.text, 235);
+                }
+            }
+            if edit_mode {
+                if let Some((sdc, badge_font)) = header_font {
+                    unsafe {
+                        cv.draw_alpha_text(
+                            sdc,
+                            badge_font,
+                            "DRAG",
+                            mk_rect(0, h / 2 - sc(8, scale), w, h / 2 + sc(8, scale)),
+                            Rgb::new(232, 106, 31),
+                            255,
+                            DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            0,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visualizer_canvas_renders_bars_and_ring() {
+        let mut spec = AudioSpectrum::default();
+        for i in 0..NUM_SPECTRUM_BARS {
+            spec.bars[i] = ((i as f32 * 0.45).sin().abs() * 0.85).max(0.12);
+            spec.peaks[i] = (spec.bars[i] + 0.1).min(1.0);
+        }
+        spec.active_audio = true;
+
+        for mode in [VisualizerMode::Bars, VisualizerMode::Ring] {
+            let (bw, bh) = base_size_for(WidgetKind::Visualizer, WidgetStyle::Cyber, mode);
+            let mut cv = RgbaCanvas::new(bw, bh);
+            let pal = palette_for(WidgetStyle::Cyber, None);
+            paint_visualizer_contents(&mut cv, &pal, WidgetStyle::Cyber, mode, &spec, 1.0, false, None);
+            let non_zero = cv.data.chunks_exact(4).filter(|p| p[3] > 20).count();
+            assert!(
+                non_zero > 200,
+                "expected non-empty pixels for {mode:?}, got {non_zero}"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_formatting_and_sampling_work() {
+        assert_eq!(format_drive_size(387.0, 484.9), "387/485G");
+        assert_eq!(format_drive_size(1200.0, 2048.0), "1.2/2.0T");
+        assert_eq!(format_gb_short(97.9), "98G");
+        assert_eq!(format_gb_short(1536.0), "1.5T");
+        assert_eq!(format_ascii_bar(50, 10), "[#####.....]");
+        let drives = sample_fixed_drives();
+        assert!(!drives.is_empty(), "expected at least one fixed drive");
+        assert!(drives.iter().any(|d| d.total_gb > 1.0));
+    }
+
+    #[test]
+    fn all_twelve_skins_use_distinct_font_and_size_identity() {
+        let styles = [
+            WidgetStyle::Obsidian,
+            WidgetStyle::Mond,
+            WidgetStyle::Robik,
+            WidgetStyle::Minimal,
+            WidgetStyle::Cyber,
+            WidgetStyle::Retro,
+            WidgetStyle::Neon,
+            WidgetStyle::Sakura,
+            WidgetStyle::Manga,
+            WidgetStyle::Mecha,
+            WidgetStyle::Ghibli,
+            WidgetStyle::Vapor,
+        ];
+        let mut faces = std::collections::HashSet::new();
+        let mut sizes = std::collections::HashSet::new();
+        for s in styles {
+            faces.insert(font_face_for(s));
+            sizes.insert(base_size(WidgetKind::Clock, s));
+        }
+        assert_eq!(faces.len(), 12, "expected 12 distinct display font faces");
+        assert_eq!(sizes.len(), 12, "expected 12 distinct clock base sizes");
+    }
+}

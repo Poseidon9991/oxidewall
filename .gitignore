@@ -1,0 +1,34 @@
+# Rust build output
+/target/
+/dist/
+Cargo.lock.bak
+
+# Compiled binaries, libraries, and installers
+*.dll
+*.lib
+*.pdb
+*.exe
+*.msi
+*.cab
+
+# Local config, backups, and secrets
+*.bak
+*.tmp
+*.swp
+*.local
+.env
+.env.*
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+
+# Temporary exploration scratch (keep final assets/)
+/tmp/
+oxidewall_specification.md
