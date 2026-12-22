@@ -23,30 +23,30 @@ use crate::ui::icons;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ICON_64_RGBA: &[u8] = include_bytes!("../../assets/icon_64.rgba");
 
-// Design tokens: neutral obsidian studio + single disciplined oxide accent
-const BG_CANVAS: Color32 = Color32::from_rgb(17, 19, 24);
-const BG_HEADER: Color32 = Color32::from_rgb(22, 25, 32);
-const BG_SURFACE: Color32 = Color32::from_rgb(27, 31, 39);
-const BG_HOVER: Color32 = Color32::from_rgb(35, 40, 51);
-const BG_ACTIVE: Color32 = Color32::from_rgb(36, 29, 26);
-const BORDER_DEFAULT: Color32 = Color32::from_rgb(42, 48, 60);
-const BORDER_STRONG: Color32 = Color32::from_rgb(66, 76, 95);
+// Design tokens: neutral carbon studio + disciplined oxide accent
+const BG_CANVAS: Color32 = Color32::from_rgb(13, 14, 17);
+const BG_HEADER: Color32 = Color32::from_rgb(17, 18, 22);
+const BG_SURFACE: Color32 = Color32::from_rgb(22, 24, 29);
+const BG_HOVER: Color32 = Color32::from_rgb(31, 34, 42);
+const BG_ACTIVE: Color32 = Color32::from_rgb(34, 24, 19);
+const BORDER_DEFAULT: Color32 = Color32::from_rgb(36, 39, 47);
+const BORDER_STRONG: Color32 = Color32::from_rgb(56, 61, 73);
 const ACCENT: Color32 = Color32::from_rgb(232, 106, 31);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(245, 126, 51);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 239, 244);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 164, 178);
-const TEXT_MUTED: Color32 = Color32::from_rgb(108, 118, 134);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 240, 244);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 162, 174);
+const TEXT_MUTED: Color32 = Color32::from_rgb(106, 112, 124);
 const STATUS_LIVE: Color32 = Color32::from_rgb(74, 222, 128);
 const STATUS_AUTO_PAUSED: Color32 = Color32::from_rgb(234, 179, 8);
 const STATUS_PAUSED: Color32 = Color32::from_rgb(148, 163, 184);
-const DANGER_BG: Color32 = Color32::from_rgb(56, 24, 28);
+const DANGER_BG: Color32 = Color32::from_rgb(50, 22, 26);
 const DANGER_BORDER: Color32 = Color32::from_rgb(112, 46, 54);
 const DANGER_TEXT: Color32 = Color32::from_rgb(252, 178, 178);
 
 // Strict 3-radius scale
 const R_BADGE: f32 = 4.0;
 const R_CONTROL: f32 = 6.0;
-const R_CARD: f32 = 10.0;
+const R_CARD: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MonitorSelection {
@@ -517,13 +517,32 @@ impl OxideWallApp {
         painter.rect_filled(rect, R_CONTROL, Color32::from_rgb(19, 22, 29));
 
         if is_web_wallpaper(path) {
-            let icon_rect = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 6.0), Vec2::splat(26.0));
-            icons::paint_web_globe(painter, icon_rect, TEXT_SECONDARY);
+            // Subtle architectural blueprint grid for local HTML/3D web scenes
+            let grid = Color32::from_rgba_unmultiplied(255, 255, 255, 9);
+            let step = 18.0_f32;
+            let mut gx = rect.left() + step;
+            while gx < rect.right() {
+                painter.line_segment(
+                    [egui::pos2(gx, rect.top() + 2.0), egui::pos2(gx, rect.bottom() - 2.0)],
+                    Stroke::new(1.0_f32, grid),
+                );
+                gx += step;
+            }
+            let mut gy = rect.top() + step;
+            while gy < rect.bottom() {
+                painter.line_segment(
+                    [egui::pos2(rect.left() + 2.0, gy), egui::pos2(rect.right() - 2.0, gy)],
+                    Stroke::new(1.0_f32, grid),
+                );
+                gy += step;
+            }
+            let icon_rect = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 6.0), Vec2::splat(24.0));
+            icons::paint_web_globe(painter, icon_rect, Color32::from_rgb(132, 170, 214));
             painter.text(
-                rect.center() + Vec2::new(0.0, 18.0),
+                rect.center() + Vec2::new(0.0, 17.0),
                 egui::Align2::CENTER_CENTER,
-                "Web wallpaper",
-                egui::FontId::proportional(11.0_f32),
+                "HTML · Interactive",
+                egui::FontId::proportional(10.5_f32),
                 TEXT_MUTED,
             );
             return;
@@ -552,125 +571,28 @@ impl OxideWallApp {
         }
     }
 
-    fn render_header(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_HEADER)
-                    .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Image::new(&self.brand_tex)
-                            .fit_to_exact_size(Vec2::splat(24.0))
-                            .rounding(Rounding::same(5.0)),
-                    );
-                    ui.label(
-                        RichText::new("OxideWall")
-                            .size(15.0_f32)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-
-                    ui.add_space(12.0);
-
-                    // Primary navigation tabs
-                    for (page, label) in [
-                        (Page::Library, "Library"),
-                        (Page::Widgets, "Widgets"),
-                        (Page::History, "History"),
-                        (Page::Schedule, "Schedule"),
-                        (Page::Settings, "Settings"),
-                    ] {
-                        let active = self.page == page;
-                        let resp = nav_tab(ui, active, label);
-                        if resp.clicked() {
-                            if page == Page::Widgets && self.page != Page::Widgets {
-                                self.config.widgets = Config::load().widgets;
-                            }
-                            self.page = page;
-                        }
-                    }
-
-                    // Right side: display switcher + compact status indicator
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (status_text, dot_color) = if !self.engine_ready {
-                            ("Starting", STATUS_AUTO_PAUSED)
-                        } else if self.manual_paused {
-                            ("Paused", STATUS_PAUSED)
-                        } else if self.selected_monitor().map_or(false, |m| m.occluded) {
-                            ("Auto-paused", STATUS_AUTO_PAUSED)
-                        } else {
-                            ("Playing", STATUS_LIVE)
-                        };
-
-                        ui.label(RichText::new(status_text).color(TEXT_SECONDARY).small());
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.2_f32, dot_color);
-
-                        if self.monitors.len() > 1 {
-                            ui.separator();
-                            if chip(ui, self.selected == MonitorSelection::All, "All").clicked() {
-                                self.selected = MonitorSelection::All;
-                            }
-                            let mons: Vec<_> = self.monitors.iter().rev().cloned().collect();
-                            for mon in mons {
-                                let label = format!("Display {}", mon.index + 1);
-                                if chip(
-                                    ui,
-                                    self.selected == MonitorSelection::Index(mon.index),
-                                    &label,
-                                )
-                                .clicked()
-                                {
-                                    self.selected = MonitorSelection::Index(mon.index);
-                                }
-                            }
-                        }
-                    });
-                });
-            });
+    fn enabled_widget_count(&self) -> usize {
+        let w = &self.config.widgets;
+        [
+            w.clock.enabled,
+            w.sysmon.enabled,
+            w.media.enabled,
+            w.visualizer.enabled,
+            w.network.enabled,
+            w.gpu.enabled,
+            w.dock.enabled,
+            w.photo.enabled,
+            w.note.enabled,
+            w.todo.enabled,
+            w.pomodoro.enabled,
+            w.desk.enabled,
+        ]
+        .into_iter()
+        .filter(|&e| e)
+        .count()
     }
 
-    fn render_footer(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("footer")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_HEADER)
-                    .inner_margin(Margin::symmetric(16.0, 6.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let msg = match self.config.schedule.mode {
-                        ScheduleMode::Off => {
-                            "Closing this window keeps your wallpaper running in the tray."
-                                .to_string()
-                        }
-                        ScheduleMode::Playlist => format!(
-                            "Playlist active · rotates every {} min",
-                            self.config.schedule.interval_minutes.max(1)
-                        ),
-                        ScheduleMode::TimeOfDay => "Time-of-day schedule active".to_string(),
-                    };
-                    ui.label(RichText::new(msg).color(TEXT_MUTED).small());
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Space pause · M mute · Ctrl+F search")
-                                .color(TEXT_MUTED)
-                                .small(),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn render_now_playing(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
         let active_path = self
             .selected_monitor()
             .and_then(|m| m.video_path.as_deref().map(PathBuf::from));
@@ -678,20 +600,204 @@ impl OxideWallApp {
             self.request_resolution_probe(p, ctx);
         }
 
-        let res_label = active_path.as_ref().and_then(|p| {
-            self.res_cache
-                .get(p)
-                .and_then(|r| *r)
-                .map(|(w, h)| {
-                    if w >= 3840 || h >= 2160 {
-                        format!("{w}×{h} (4K)")
-                    } else if w >= 2560 || h >= 1440 {
-                        format!("{w}×{h} (1440p)")
-                    } else {
-                        format!("{w}×{h}")
+        let (status_text, dot_color) = if !self.engine_ready {
+            ("Starting", STATUS_AUTO_PAUSED)
+        } else if self.manual_paused {
+            ("Paused", STATUS_PAUSED)
+        } else if self.selected_monitor().map_or(false, |m| m.occluded) {
+            ("Auto-paused", STATUS_AUTO_PAUSED)
+        } else {
+            ("Playing", STATUS_LIVE)
+        };
+
+        let lib_count = self.wallpapers.len();
+        let wid_count = self.enabled_widget_count();
+        let hist_count = self.config.history.len();
+
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(204.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_HEADER)
+                    .inner_margin(Margin::symmetric(12.0, 14.0))
+                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT)),
+            )
+            .show(ctx, |ui| {
+                // Brand header
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new(&self.brand_tex)
+                            .fit_to_exact_size(Vec2::splat(26.0))
+                            .rounding(Rounding::same(6.0)),
+                    );
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new("OxideWall")
+                                .size(14.5_f32)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.0_f32, dot_color);
+                            ui.label(RichText::new(status_text).color(TEXT_MUTED).size(11.0_f32));
+                        });
+                    });
+                });
+
+                ui.add_space(16.0);
+
+                // Primary navigation rail
+                let nav_items: [(Page, &str, Option<String>, fn(&egui::Painter, egui::Rect, Color32)); 5] = [
+                    (Page::Library, "Library", Some(format!("{lib_count}")), icons::paint_grid),
+                    (
+                        Page::Widgets,
+                        "Widgets",
+                        if wid_count > 0 { Some(format!("{wid_count}/12")) } else { None },
+                        icons::paint_widgets,
+                    ),
+                    (
+                        Page::History,
+                        "History",
+                        if hist_count > 0 { Some(format!("{hist_count}")) } else { None },
+                        icons::paint_history,
+                    ),
+                    (Page::Schedule, "Schedule", None, icons::paint_schedule),
+                    (Page::Settings, "Settings", None, icons::paint_settings),
+                ];
+
+                for (page, label, badge, icon_fn) in nav_items {
+                    let active = self.page == page;
+                    if sidebar_nav_item(ui, active, label, badge.as_deref(), icon_fn).clicked() {
+                        if page == Page::Widgets && self.page != Page::Widgets {
+                            self.config.widgets = Config::load().widgets;
+                        }
+                        self.page = page;
                     }
-                })
-        });
+                    ui.add_space(2.0);
+                }
+
+                if self.monitors.len() > 1 {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("DISPLAY").color(TEXT_MUTED).size(10.0_f32));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let mons: Vec<_> = self.monitors.clone();
+                        for mon in mons {
+                            let lbl = format!("D{}", mon.index + 1);
+                            if chip(ui, self.selected == MonitorSelection::Index(mon.index), &lbl).clicked() {
+                                self.selected = MonitorSelection::Index(mon.index);
+                            }
+                        }
+                        if chip(ui, self.selected == MonitorSelection::All, "All").clicked() {
+                            self.selected = MonitorSelection::All;
+                        }
+                    });
+                }
+
+                // Persistent Now Playing mini-deck pinned to bottom of sidebar
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("Space pause · M mute · Ctrl+F")
+                            .color(TEXT_MUTED)
+                            .size(10.0_f32),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::Frame::none()
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                        .rounding(Rounding::same(R_CARD))
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                            ui.set_width(ui.available_width());
+                            let w = ui.available_width();
+                            let thumb_h = (w * 9.0 / 16.0).round();
+                            let (thumb_r, _) =
+                                ui.allocate_exact_size(Vec2::new(w, thumb_h), egui::Sense::hover());
+                            if let Some(ref p) = active_path {
+                                self.render_thumbnail(ui, p, thumb_r, false);
+                            } else {
+                                ui.painter().rect_filled(thumb_r, R_CONTROL, BG_CANVAS);
+                                ui.painter().text(
+                                    thumb_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "No wallpaper",
+                                    egui::FontId::proportional(11.0_f32),
+                                    TEXT_MUTED,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                thumb_r,
+                                R_CONTROL,
+                                Stroke::new(1.0_f32, BORDER_DEFAULT),
+                            );
+
+                            ui.add_space(6.0);
+                            let title = active_path
+                                .as_deref()
+                                .map(file_display_name)
+                                .unwrap_or_else(|| "Select a wallpaper".to_string());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let pause_tip = if self.manual_paused { "Resume (Space)" } else { "Pause (Space)" };
+                                if icon_only_button(ui, self.manual_paused, |p, r, c| {
+                                    if self.manual_paused {
+                                        icons::paint_play(p, r, c);
+                                    } else {
+                                        icons::paint_pause(p, r, c);
+                                    }
+                                })
+                                .on_hover_text(pause_tip)
+                                .clicked()
+                                {
+                                    self.toggle_pause();
+                                }
+
+                                let mute_tip = if self.muted { "Unmute (M)" } else { "Mute (M)" };
+                                if icon_only_button(ui, self.muted, |p, r, c| {
+                                    icons::paint_volume(p, r, self.muted, c);
+                                })
+                                .on_hover_text(mute_tip)
+                                .clicked()
+                                {
+                                    self.toggle_mute();
+                                }
+
+                                let mut vol = self.volume;
+                                if compact_volume_slider(ui, &mut vol, self.muted).changed() {
+                                    self.volume = vol;
+                                    self.config.volume = vol;
+                                    let _ = ipc::send_command(&IpcCommand::SetVolume { volume: vol });
+                                }
+                            });
+                            });
+                        });
+                });
+            });
+    }
+
+    fn render_library_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Contextual 1080p optimizer bar (only shown when active video exceeds 1080p or optimizing)
+        let active_path = self
+            .selected_monitor()
+            .and_then(|m| m.video_path.as_deref().map(PathBuf::from));
         let is_over_1080p = active_path.as_ref().map_or(false, |p| {
             !is_web_wallpaper(p)
                 && self
@@ -700,122 +806,22 @@ impl OxideWallApp {
                     .and_then(|r| *r)
                     .map_or(false, |(w, h)| w > 1920 || h > 1080)
         });
-
-        let mon_info = match self.selected {
-            MonitorSelection::All => {
-                format!("All displays ({})", self.monitors.len().max(1))
-            }
-            MonitorSelection::Index(idx) => self
-                .monitors
-                .iter()
-                .find(|m| m.index == idx)
-                .map(|m| {
-                    let role = if m.is_primary { "Primary" } else { "Secondary" };
-                    format!("Display {} · {}×{} · {}", idx + 1, m.width, m.height, role)
-                })
-                .unwrap_or_else(|| format!("Display {}", idx + 1)),
-        };
-
-        egui::Frame::none()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
-            .rounding(Rounding::same(R_CARD))
-            .inner_margin(Margin::same(12.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let preview_size = Vec2::new(208.0, 117.0);
-                    let (preview_rect, _) =
-                        ui.allocate_exact_size(preview_size, egui::Sense::hover());
-                    if let Some(ref p) = active_path {
-                        self.render_thumbnail(ui, p, preview_rect, false);
-                    } else {
-                        ui.painter()
-                            .rect_filled(preview_rect, R_CONTROL, Color32::from_rgb(19, 22, 29));
-                        ui.painter().text(
-                            preview_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "No wallpaper",
-                            egui::FontId::proportional(12.0_f32),
-                            TEXT_MUTED,
-                        );
-                    }
-                    ui.painter().rect_stroke(
-                        preview_rect,
-                        R_CONTROL,
-                        Stroke::new(1.0_f32, BORDER_DEFAULT),
-                    );
-
-                    ui.add_space(16.0);
-
-                    ui.vertical(|ui| {
-                        let title = active_path
-                            .as_deref()
-                            .map(file_display_name)
-                            .unwrap_or_else(|| "Select a wallpaper".to_string());
-                        ui.label(
-                            RichText::new(title)
-                                .size(17.0_f32)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-
+        if self.optimizing.is_some() || is_over_1080p {
+            if let Some(ref p) = active_path {
+                egui::Frame::none()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                    .rounding(Rounding::same(R_CARD))
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(mon_info).color(TEXT_SECONDARY).small());
-                            if let Some(ref rl) = res_label {
-                                ui.label(RichText::new("·").color(TEXT_MUTED).small());
-                                ui.label(RichText::new(rl).color(TEXT_SECONDARY).small());
-                            } else if active_path.as_deref().map_or(false, is_web_wallpaper) {
-                                ui.label(RichText::new("·").color(TEXT_MUTED).small());
-                                ui.label(
-                                    RichText::new("Local web (offline)")
-                                        .color(TEXT_SECONDARY)
-                                        .small(),
-                                );
-                            }
-                        });
-
-                        ui.add_space(12.0);
-
-                        ui.horizontal(|ui| {
-                            // Play / Pause button with crisp vector icon
-                            let pause_text = if self.manual_paused { "Resume" } else { "Pause" };
-                            if icon_button(
-                                ui,
-                                pause_text,
-                                self.manual_paused,
-                                |p, r, c| {
-                                    if self.manual_paused {
-                                        icons::paint_play(p, r, c);
-                                    } else {
-                                        icons::paint_pause(p, r, c);
-                                    }
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.toggle_pause();
-                            }
-
-                            // Mute button with crisp vector icon
-                            let mute_tip = if self.muted { "Unmute (M)" } else { "Mute (M)" };
-                            let mute_resp = icon_only_button(ui, self.muted, |p, r, c| {
-                                icons::paint_volume(p, r, self.muted, c);
-                            })
-                            .on_hover_text(mute_tip);
-                            if mute_resp.clicked() {
-                                self.toggle_mute();
-                            }
-
-                            let mut vol = self.volume;
-                            if volume_slider(ui, &mut vol, self.muted).changed() {
-                                self.volume = vol;
-                                self.config.volume = vol;
-                                let _ = ipc::send_command(&IpcCommand::SetVolume { volume: vol });
-                            }
-
-                            // Contextual 1080p optimization action
-                            if let Some(ref p) = active_path {
+                            ui.label(
+                                RichText::new("Active video is above 1080p — transcode to cut GPU/RAM usage.")
+                                    .color(TEXT_SECONDARY)
+                                    .small(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if let Some(ref opt) = self.optimizing {
                                     let pct = opt
                                         .progress
@@ -824,10 +830,10 @@ impl OxideWallApp {
                                         .unwrap_or(0);
                                     ui.add(
                                         egui::ProgressBar::new(pct as f32 / 100.0)
-                                            .desired_width(120.0)
+                                            .desired_width(130.0)
                                             .text(format!("Optimizing {pct}%")),
                                     );
-                                } else if is_over_1080p {
+                                } else {
                                     let btn = egui::Button::new(
                                         RichText::new("Optimize to 1080p")
                                             .color(Color32::WHITE)
@@ -836,26 +842,16 @@ impl OxideWallApp {
                                     .fill(ACCENT)
                                     .stroke(Stroke::NONE)
                                     .rounding(Rounding::same(R_CONTROL));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_text(
-                                            "Converts this high-res video to 1080p MP4 to lower memory usage.",
-                                        )
-                                        .clicked()
-                                    {
+                                    if ui.add(btn).clicked() {
                                         self.start_optimize_1080p(p.clone(), ctx.clone());
                                     }
                                 }
-                            }
+                            });
                         });
                     });
-                });
-            });
-    }
-
-    fn render_library_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        self.render_now_playing(ui, ctx);
-        ui.add_space(16.0);
+                ui.add_space(12.0);
+            }
+        }
 
         let query = self.search.trim().to_ascii_lowercase();
         let filtered: Vec<PathBuf> = self
@@ -3440,12 +3436,11 @@ impl eframe::App for OxideWallApp {
             }
         }
 
-        self.render_header(ctx);
-        self.render_footer(ctx);
+        self.render_sidebar(ctx);
 
         let mut restart_service_requested = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(Margin::same(16.0)))
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(Margin::same(20.0)))
             .show(ctx, |ui| {
                 if let Some(ref err) = self.last_error {
                     banner(ui, err, true, false);
@@ -3734,10 +3729,6 @@ fn widget_style_combo(
     changed
 }
 
-fn volume_slider(ui: &mut egui::Ui, value: &mut u8, muted: bool) -> egui::Response {
-    percent_slider(ui, value, 0, 100, muted)
-}
-
 fn percent_slider(
     ui: &mut egui::Ui,
     value: &mut u8,
@@ -3835,23 +3826,6 @@ fn percent_slider(
     resp
 }
 
-fn nav_tab(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
-    let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-    let resp = egui::Frame::none()
-        .fill(if active { BG_SURFACE } else { Color32::TRANSPARENT })
-        .rounding(Rounding::same(R_CONTROL))
-        .inner_margin(Margin::symmetric(10.0, 5.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).color(fg).strong().small());
-        })
-        .response
-        .interact(egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
 fn chip(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
     let (bg, border, fg) = if active {
         (ACCENT, ACCENT_HOVER, Color32::WHITE)
@@ -3865,38 +3839,6 @@ fn chip(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
         .inner_margin(Margin::symmetric(10.0, 4.0))
         .show(ui, |ui| {
             ui.label(RichText::new(label).color(fg).small());
-        })
-        .response
-        .interact(egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    accent: bool,
-    draw_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
-) -> egui::Response {
-    let (bg, border, fg) = if accent {
-        (ACCENT, ACCENT_HOVER, Color32::WHITE)
-    } else {
-        (BG_HOVER, BORDER_STRONG, TEXT_PRIMARY)
-    };
-    let resp = egui::Frame::none()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(R_CONTROL))
-        .inner_margin(Margin::symmetric(10.0, 5.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                draw_icon(ui.painter(), rect, fg);
-                ui.label(RichText::new(label).color(fg).strong().small());
-            });
         })
         .response
         .interact(egui::Sense::click());
@@ -3939,6 +3881,134 @@ fn icon_only_button(
     resp
 }
 
+fn compact_volume_slider(ui: &mut egui::Ui, value: &mut u8, muted: bool) -> egui::Response {
+    let track_w = ui.available_width().max(64.0);
+    let total_h = 26.0_f32;
+    let (rect, mut resp) =
+        ui.allocate_exact_size(Vec2::new(track_w, total_h), egui::Sense::click_and_drag());
+    let pad_x = 6.0_f32;
+    let left = rect.left() + pad_x;
+    let right = rect.right() - pad_x;
+    let span = (right - left).max(1.0);
+
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let px = resp.interact_pointer_pos().unwrap().x;
+        let frac = ((px - left) / span).clamp(0.0, 1.0);
+        let new_val = (frac * 100.0).round() as u8;
+        if new_val != *value {
+            *value = new_val;
+            resp.mark_changed();
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let frac = (*value as f32 / 100.0).clamp(0.0, 1.0);
+    let cy = rect.center().y;
+    let track_h = 4.0_f32;
+    let thumb_x = left + span * frac;
+    let fill_col = if muted { TEXT_MUTED } else { ACCENT };
+    let p = ui.painter();
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(left, cy - track_h * 0.5), egui::pos2(right, cy + track_h * 0.5)),
+        Rounding::same(2.0),
+        BORDER_STRONG,
+    );
+    if thumb_x > left + 1.0 {
+        p.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(left, cy - track_h * 0.5), egui::pos2(thumb_x, cy + track_h * 0.5)),
+            Rounding::same(2.0),
+            fill_col,
+        );
+    }
+    p.circle_filled(egui::pos2(thumb_x, cy), 5.5_f32, if muted { TEXT_SECONDARY } else { Color32::WHITE });
+    resp
+}
+
+fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    active: bool,
+    label: &str,
+    badge: Option<&str>,
+    draw_icon: fn(&egui::Painter, egui::Rect, Color32),
+) -> egui::Response {
+    let w = ui.available_width();
+    let h = 32.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let bg = if active {
+        BG_SURFACE
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let p = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        p.rect_filled(rect, R_CONTROL, bg);
+    }
+    if active {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 7.0),
+                egui::pos2(rect.left() + 3.5, rect.bottom() - 7.0),
+            ),
+            Rounding::same(1.5),
+            ACCENT,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    draw_icon(p, icon_rect, if active { ACCENT } else { TEXT_MUTED });
+    p.text(
+        egui::pos2(rect.left() + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0_f32),
+        fg,
+    );
+    if let Some(b) = badge {
+        p.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            b,
+            egui::FontId::proportional(11.0_f32),
+            TEXT_MUTED,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(34.0, 18.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    let track_bg = if *on {
+        ACCENT
+    } else if resp.hovered() {
+        BORDER_STRONG
+    } else {
+        Color32::from_rgb(44, 48, 58)
+    };
+    p.rect_filled(rect, Rounding::same(9.0), track_bg);
+    let thumb_x = if *on { rect.right() - 9.0 } else { rect.left() + 9.0 };
+    p.circle_filled(egui::pos2(thumb_x, rect.center().y), 6.5_f32, Color32::WHITE);
+    resp
+}
+
 fn setting_row_toggle(
     ui: &mut egui::Ui,
     title: &str,
@@ -3952,7 +4022,7 @@ fn setting_row_toggle(
             ui.label(RichText::new(description).color(TEXT_MUTED).small());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.checkbox(value, "").changed() {
+            if toggle_switch(ui, value).changed() {
                 changed = true;
             }
         });
@@ -4028,10 +4098,30 @@ fn file_ext_badge(path: &Path) -> String {
 }
 
 fn apply_theme(ctx: &egui::Context) {
+    // Load native Windows Segoe UI + Consolas so the app looks native instead of default egui.
+    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(segoe) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), egui::FontData::from_owned(segoe));
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.insert(0, "segoe_ui".to_owned());
+        }
+    }
+    if let Ok(consola) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), egui::FontData::from_owned(consola));
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            fam.insert(0, "consolas".to_owned());
+        }
+    }
+    ctx.set_fonts(fonts);
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_SURFACE;
-    visuals.extreme_bg_color = BG_HEADER;
+    visuals.extreme_bg_color = BG_CANVAS;
     visuals.faint_bg_color = BG_SURFACE;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = ACCENT;
@@ -4091,8 +4181,8 @@ pub fn run_ui() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("OxideWall")
             .with_icon(icon_data)
-            .with_inner_size([880.0, 600.0])
-            .with_min_inner_size([660.0, 460.0])
+            .with_inner_size([980.0, 650.0])
+            .with_min_inner_size([740.0, 480.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

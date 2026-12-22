@@ -124,6 +124,54 @@ pub fn paint_close(p: &Painter, rect: Rect, color: Color32) {
     p.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], stroke);
 }
 
+pub fn paint_grid(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.34;
+    let gap = s * 0.22;
+    let cell = (s * 2.0 - gap) * 0.5;
+    let stroke = Stroke::new(1.3_f32, color);
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let x0 = if dx < 0.0 { c.x - s } else { c.x + gap * 0.5 };
+        let y0 = if dy < 0.0 { c.y - s } else { c.y + gap * 0.5 };
+        let r = Rect::from_min_size(pos2(x0, y0), vec2(cell, cell));
+        p.rect_stroke(r, 1.5, stroke);
+    }
+}
+
+pub fn paint_widgets(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.36;
+    let stroke = Stroke::new(1.3_f32, color);
+    let left = Rect::from_min_max(pos2(c.x - s, c.y - s), pos2(c.x - s * 0.12, c.y + s));
+    let top_r = Rect::from_min_max(pos2(c.x + s * 0.14, c.y - s), pos2(c.x + s, c.y - s * 0.12));
+    let bot_r = Rect::from_min_max(pos2(c.x + s * 0.14, c.y + s * 0.14), pos2(c.x + s, c.y + s));
+    p.rect_stroke(left, 1.5, stroke);
+    p.rect_stroke(top_r, 1.5, stroke);
+    p.rect_stroke(bot_r, 1.5, stroke);
+}
+
+pub fn paint_schedule(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.35;
+    let stroke = Stroke::new(1.3_f32, color);
+    let box_r = Rect::from_min_max(pos2(c.x - s, c.y - s * 0.72), pos2(c.x + s, c.y + s));
+    p.rect_stroke(box_r, 1.5, stroke);
+    p.line_segment([pos2(c.x - s, c.y - s * 0.18), pos2(c.x + s, c.y - s * 0.18)], stroke);
+    p.line_segment([pos2(c.x - s * 0.45, c.y - s), pos2(c.x - s * 0.45, c.y - s * 0.45)], stroke);
+    p.line_segment([pos2(c.x + s * 0.45, c.y - s), pos2(c.x + s * 0.45, c.y - s * 0.45)], stroke);
+}
+
+pub fn paint_settings(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.36;
+    let stroke = Stroke::new(1.3_f32, color);
+    for (dy, knob_x) in [(-s * 0.55, c.x - s * 0.25), (0.0, c.x + s * 0.32), (s * 0.55, c.x - s * 0.1)] {
+        let y = c.y + dy;
+        p.line_segment([pos2(c.x - s, y), pos2(c.x + s, y)], stroke);
+        p.circle_filled(pos2(knob_x, y), 2.1, color);
+    }
+}
+
 pub fn icon_size() -> Vec2 {
     vec2(16.0, 16.0)
 }
