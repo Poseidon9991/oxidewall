@@ -25,6 +25,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
 UninstallDisplayName={#AppName}
 
 [Languages]
@@ -53,6 +54,8 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 procedure StopOxideWall;
 var
   ExePath: String;
+  DllPath: String;
+  OldDllPath: String;
   ResultCode: Integer;
 begin
   ExePath := ExpandConstant('{app}\{#AppExeName}');
@@ -63,6 +66,12 @@ begin
   end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
+  // Explorer may keep oxidewall_tap.dll mapped; renaming works on NTFS without closing Explorer.
+  DllPath := ExpandConstant('{app}\oxidewall_tap.dll');
+  OldDllPath := ExpandConstant('{app}\oxidewall_tap.dll.old');
+  DeleteFile(OldDllPath);
+  if FileExists(DllPath) then
+    RenameFile(DllPath, OldDllPath);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -79,6 +88,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopOxideWall;
+    DeleteFile(ExpandConstant('{app}\oxidewall_tap.dll.old'));
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'OxideWall');
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN OxideWallDaemon /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end
