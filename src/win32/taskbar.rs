@@ -1,26 +1,290 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
-use windows::core::{w, s};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::core::{s, w, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, InvalidateRect, MonitorFromWindow, RedrawWindow,
     SetWindowRgn, HMONITOR, MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
     RDW_INVALIDATE, RDW_UPDATENOW,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, IsWindow,
+    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
 };
 
 use crate::config::{TaskbarAppearance, TaskbarConfig, TaskbarStyle};
 use super::monitor::{MonitorInfo, MonitorRect};
 
+// Must match tap/src/lib.rs exactly.
+const OXIDEWALL_TAP_CLSID: GUID = GUID::from_u128(0x6e4b_9d21_4c7a_4b8e_9f2a_3d1c_8e5b_7041);
+const SHM_MAGIC: u32 = 0x4F58_5442;
+const SHM_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct TaskbarShmState {
+    magic: u32,
+    version: u32,
+    seq: u32,
+    enabled: u32,
+    shutdown: u32,
+    dynamic_maximized: u32,
+    desktop_style: u32, // 0=Default, 1=Clear, 2=Blur, 3=Acrylic, 4=Tinted
+    desktop_abgr: u32,
+    maximized_style: u32,
+    maximized_abgr: u32,
+    any_maximized: u32,
+    monitor_count: u32,
+    monitor_rects: [[i32; 4]; 8],
+    monitor_max: [u32; 8],
+}
+
+type InitializeXamlDiagnosticsExFn = unsafe extern "system" fn(
+    end_point_name: PCWSTR,
+    pid: u32,
+    wsz_dll_xaml_diagnostics: PCWSTR,
+    wsz_tap_dll_name: PCWSTR,
+    tap_clsid: GUID,
+    wsz_initialization_data: PCWSTR,
+) -> HRESULT;
+
+fn style_code(style: TaskbarStyle) -> u32 {
+    match style {
+        TaskbarStyle::Default => 0,
+        TaskbarStyle::Clear => 1,
+        TaskbarStyle::Blur => 2,
+        TaskbarStyle::Acrylic => 3,
+        TaskbarStyle::Tinted => 4,
+    }
+}
+
+fn find_tap_dll_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let direct = dir.join("oxidewall_tap.dll");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let dev = dir.join("..").join("..").join("tap").join("target").join("release").join("oxidewall_tap.dll");
+    if dev.is_file() {
+        return dev.canonicalize().ok().or(Some(dev));
+    }
+    None
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct TapHost {
+    shm_handle: HANDLE,
+    shm_view: MEMORY_MAPPED_VIEW_ADDRESS,
+    event_handle: HANDLE,
+    seq: u32,
+    attached_pid: u32,
+    attaching: Arc<AtomicBool>,
+    ever_enabled: bool,
+}
+
+unsafe impl Send for TapHost {}
+
+impl TapHost {
+    fn new() -> Option<Self> {
+        unsafe {
+            let size = std::mem::size_of::<TaskbarShmState>() as u32;
+            let shm_handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size,
+                w!("Local\\OxideWallTaskbarState"),
+            )
+            .ok()?;
+            let shm_view = MapViewOfFile(shm_handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
+            if shm_view.Value.is_null() {
+                let _ = CloseHandle(shm_handle);
+                return None;
+            }
+            let event_handle =
+                CreateEventW(None, false, false, w!("Local\\OxideWallTaskbarEvent")).ok()?;
+            let init = TaskbarShmState {
+                magic: SHM_MAGIC,
+                version: SHM_VERSION,
+                seq: 0,
+                enabled: 0,
+                shutdown: 0,
+                dynamic_maximized: 0,
+                desktop_style: 0,
+                desktop_abgr: 0,
+                maximized_style: 0,
+                maximized_abgr: 0,
+                any_maximized: 0,
+                monitor_count: 0,
+                monitor_rects: [[0; 4]; 8],
+                monitor_max: [0; 8],
+            };
+            ptr::write_volatile(shm_view.Value as *mut TaskbarShmState, init);
+            Some(Self {
+                shm_handle,
+                shm_view,
+                event_handle,
+                seq: 0,
+                attached_pid: 0,
+                attaching: Arc::new(AtomicBool::new(false)),
+                ever_enabled: false,
+            })
+        }
+    }
+
+    fn publish(
+        &mut self,
+        cfg: &TaskbarConfig,
+        monitors: &[(MonitorRect, bool)],
+        any_max: bool,
+        shutdown: bool,
+    ) {
+        self.seq = self.seq.wrapping_add(1);
+        let mut monitor_rects = [[0i32; 4]; 8];
+        let mut monitor_max = [0u32; 8];
+        let count = monitors.len().min(8);
+        for (i, (r, m)) in monitors.iter().take(count).enumerate() {
+            monitor_rects[i] = [r.left, r.top, r.right, r.bottom];
+            monitor_max[i] = if *m { 1 } else { 0 };
+        }
+        let d_abgr = pack_abgr(cfg.desktop.color, cfg.desktop.opacity);
+        let m_abgr = pack_abgr(cfg.maximized.color, cfg.maximized.opacity);
+        let state = TaskbarShmState {
+            magic: SHM_MAGIC,
+            version: SHM_VERSION,
+            seq: self.seq,
+            enabled: if cfg.enabled && !shutdown { 1 } else { 0 },
+            shutdown: if shutdown { 1 } else { 0 },
+            dynamic_maximized: if cfg.dynamic_maximized { 1 } else { 0 },
+            desktop_style: style_code(cfg.desktop.style),
+            desktop_abgr: d_abgr,
+            maximized_style: style_code(cfg.maximized.style),
+            maximized_abgr: m_abgr,
+            any_maximized: if any_max { 1 } else { 0 },
+            monitor_count: count as u32,
+            monitor_rects,
+            monitor_max,
+        };
+        unsafe {
+            ptr::write_volatile(self.shm_view.Value as *mut TaskbarShmState, state);
+            let _ = SetEvent(self.event_handle);
+        }
+        if cfg.enabled && !shutdown {
+            self.ever_enabled = true;
+        }
+    }
+
+    fn ensure_attached(&mut self) {
+        let primary = unsafe { FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default() };
+        if primary.is_invalid() {
+            return;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(primary, Some(&mut pid));
+        }
+        if pid == 0 || pid == self.attached_pid || self.attaching.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(dll_path) = find_tap_dll_path() else {
+            return;
+        };
+        let dll_str = dll_path.to_string_lossy().to_string();
+        // Strip extended-length prefix if canonicalized.
+        let clean = dll_str.strip_prefix(r"\\?\").unwrap_or(&dll_str).to_string();
+
+        self.attached_pid = pid;
+        self.attaching.store(true, Ordering::Relaxed);
+        let attaching = Arc::clone(&self.attaching);
+        thread::spawn(move || {
+            let hr = unsafe { inject_xaml_tap(pid, &clean) };
+            let _ = hr;
+            attaching.store(false, Ordering::Relaxed);
+        });
+    }
+
+    fn reset_attachment(&mut self) {
+        self.attached_pid = 0;
+    }
+
+    fn shutdown_and_wait(&mut self, cfg: &TaskbarConfig) {
+        if self.ever_enabled || self.attached_pid != 0 {
+            self.publish(cfg, &[], false, true);
+            thread::sleep(std::time::Duration::from_millis(120));
+            self.attached_pid = 0;
+        }
+    }
+}
+
+impl Drop for TapHost {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.shm_view.Value.is_null() {
+                let _ = UnmapViewOfFile(self.shm_view);
+            }
+            if !self.shm_handle.is_invalid() {
+                let _ = CloseHandle(self.shm_handle);
+            }
+            if !self.event_handle.is_invalid() {
+                let _ = CloseHandle(self.event_handle);
+            }
+        }
+    }
+}
+
+unsafe fn inject_xaml_tap(pid: u32, dll_path: &str) -> HRESULT {
+    let Ok(xaml) = LoadLibraryW(w!("Windows.UI.Xaml.dll")) else {
+        return HRESULT(-1);
+    };
+    let Some(proc) = GetProcAddress(xaml, s!("InitializeXamlDiagnosticsEx")) else {
+        return HRESULT(-2);
+    };
+    let init_fn: InitializeXamlDiagnosticsExFn = std::mem::transmute(proc);
+    let dll_w = to_wide_null(dll_path);
+    let empty_w = to_wide_null("");
+
+    let mut last_hr = HRESULT(-3);
+    for idx in 1..=6 {
+        let ep = to_wide_null(&format!("VisualDiagConnection{idx}"));
+        let hr = init_fn(
+            PCWSTR(ep.as_ptr()),
+            pid,
+            PCWSTR::null(),
+            PCWSTR(dll_w.as_ptr()),
+            OXIDEWALL_TAP_CLSID,
+            PCWSTR(empty_w.as_ptr()),
+        );
+        last_hr = hr;
+        if hr.is_ok() {
+            return hr;
+        }
+        // Only retry on endpoint-already-in-use (ERROR_ALREADY_EXISTS / E_FAIL).
+        if hr.0 as u32 != 0x8007_00B7 && hr.0 as u32 != 0x8000_4005 {
+            break;
+        }
+    }
+    last_hr
+}
+
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
-const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 2;
 
@@ -71,9 +335,10 @@ fn accent_policy_for(appearance: TaskbarAppearance) -> AccentPolicy {
             animation_id: 0,
         },
         TaskbarStyle::Blur => AccentPolicy {
-            accent_state: ACCENT_ENABLE_BLURBEHIND,
+            // Win11 26H2 renders legacy ACCENT_ENABLE_BLURBEHIND dark; soft acrylic gives real frosted blur.
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
             accent_flags: ACCENT_FLAG_DRAW_ALL_BORDERS,
-            gradient_color: pack_abgr(appearance.color, appearance.opacity),
+            gradient_color: pack_abgr(appearance.color, appearance.opacity.clamp(1, 140)),
             animation_id: 0,
         },
         TaskbarStyle::Acrylic => AccentPolicy {
@@ -133,6 +398,7 @@ pub struct TaskbarController {
     trays: HashMap<isize, TrayState>,
     maximized_monitors: Vec<(MonitorRect, bool)>,
     any_maximized_fallback: bool,
+    tap: Option<TapHost>,
 }
 
 impl Default for TaskbarController {
@@ -148,7 +414,22 @@ impl TaskbarController {
             trays: HashMap::new(),
             maximized_monitors: Vec::new(),
             any_maximized_fallback: false,
+            tap: None,
         }
+    }
+
+    fn ensure_tap(&mut self) -> Option<&mut TapHost> {
+        if self.tap.is_none() {
+            self.tap = TapHost::new();
+        }
+        self.tap.as_mut()
+    }
+
+    fn wants_tap(&self) -> bool {
+        self.cfg.enabled
+            && (self.cfg.desktop.style != TaskbarStyle::Default
+                || (self.cfg.dynamic_maximized
+                    && self.cfg.maximized.style != TaskbarStyle::Default))
     }
 
     pub fn needs_guard_timer(&self) -> bool {
@@ -165,6 +446,9 @@ impl TaskbarController {
         self.cfg = cfg.clone();
 
         if !self.cfg.enabled {
+            if let Some(ref mut tap) = self.tap {
+                tap.publish(&self.cfg, &[], false, false);
+            }
             if was_enabled || !self.trays.is_empty() {
                 self.restore_all();
             }
@@ -173,6 +457,17 @@ impl TaskbarController {
 
         if was_floating && !self.cfg.floating {
             self.clear_regions();
+        }
+        if self.wants_tap() {
+            let cfg_clone = self.cfg.clone();
+            let mons = self.maximized_monitors.clone();
+            let any_max = self.any_maximized_fallback;
+            if let Some(tap) = self.ensure_tap() {
+                tap.publish(&cfg_clone, &mons, any_max, false);
+                tap.ensure_attached();
+            }
+        } else if let Some(ref mut tap) = self.tap {
+            tap.publish(&self.cfg, &self.maximized_monitors, self.any_maximized_fallback, false);
         }
         self.apply_all(false);
     }
@@ -193,6 +488,9 @@ impl TaskbarController {
         self.any_maximized_fallback = maximized.iter().any(|&m| m);
 
         if self.cfg.enabled && (changed || self.cfg.dynamic_maximized) {
+            if let Some(ref mut tap) = self.tap {
+                tap.publish(&self.cfg, &self.maximized_monitors, self.any_maximized_fallback, false);
+            }
             // Only force region check when dimensions change; always reapply composition on state change.
             self.apply_all(false);
         }
@@ -207,12 +505,29 @@ impl TaskbarController {
 
     pub fn invalidate_and_reapply(&mut self) {
         self.trays.clear();
+        if let Some(ref mut tap) = self.tap {
+            tap.reset_attachment();
+        }
         if self.cfg.enabled {
+            if self.wants_tap() {
+                let cfg_clone = self.cfg.clone();
+                let mons = self.maximized_monitors.clone();
+                let any_max = self.any_maximized_fallback;
+                if let Some(tap) = self.ensure_tap() {
+                    tap.publish(&cfg_clone, &mons, any_max, false);
+                    tap.ensure_attached();
+                }
+            }
             self.apply_all(true);
         }
     }
 
     pub fn restore_all(&mut self) {
+        if let Some(ref mut tap) = self.tap {
+            let mut off = self.cfg.clone();
+            off.enabled = false;
+            tap.publish(&off, &[], false, false);
+        }
         let hwnds = self.collect_target_hwnds();
         for hwnd in hwnds {
             let key = hwnd.0 as isize;
@@ -366,6 +681,9 @@ impl TaskbarController {
 
 impl Drop for TaskbarController {
     fn drop(&mut self) {
+        if let Some(ref mut tap) = self.tap {
+            tap.shutdown_and_wait(&self.cfg);
+        }
         if !self.trays.is_empty() {
             self.restore_all();
         }
@@ -457,8 +775,8 @@ mod tests {
             color: [10, 20, 30],
             opacity: 160,
         });
-        assert_eq!(blur.accent_state, ACCENT_ENABLE_BLURBEHIND);
-        assert_eq!((blur.gradient_color >> 24) & 0xFF, 160);
+        assert_eq!(blur.accent_state, ACCENT_ENABLE_ACRYLICBLURBEHIND);
+        assert_eq!((blur.gradient_color >> 24) & 0xFF, 140);
 
         let tinted = accent_policy_for(TaskbarAppearance {
             style: TaskbarStyle::Tinted,

@@ -19,6 +19,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "cargo build --release failed with exit code $LASTEXITCODE"
 }
 
+Write-Host "Building OxideWall XAML TAP DLL (release)..." -ForegroundColor Cyan
+cargo build --release --manifest-path (Join-Path $Root 'tap\Cargo.toml')
+if ($LASTEXITCODE -ne 0) {
+    throw "tap cargo build --release failed with exit code $LASTEXITCODE"
+}
+
 # Locate Inno Setup compiler (ISCC.exe)
 $Candidates = @(
     (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),

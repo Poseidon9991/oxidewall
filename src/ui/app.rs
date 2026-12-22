@@ -3476,7 +3476,7 @@ impl OxideWallApp {
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Turning this off or exiting OxideWall restores the Windows taskbar immediately. On some Windows 11 builds, Explorer may draw a faint system tint above Clear unless floating margins clip the top hairline.")
+                RichText::new("Uses OxideWall's native XAML TAP bridge (oxidewall_tap.dll) on Windows 11. Turning this off or exiting OxideWall restores the stock taskbar automatically.")
                     .color(TEXT_MUTED)
                     .size(11.0_f32),
             );
