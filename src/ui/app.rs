@@ -10,7 +10,8 @@ use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, TextureHan
 
 use crate::config::{
     builtin_presets, is_supported_wallpaper, is_web_wallpaper, validate_local_wallpaper_path,
-    AppRule, AppRuleAction, Config, DockShortcut, MonitorLayout, ScheduleMode, TimeSlot, TodoItem,
+    AppRule, AppRuleAction, Config, DockShortcut, MonitorLayout, ScheduleMode, TaskbarAppearance,
+    TaskbarConfig, TaskbarStyle, TimeSlot, TodoItem,
     VisualizerColors, VisualizerMode, WidgetFont, WidgetPlacement, WidgetPreset, WidgetStyle,
     MAX_DOCK_ITEMS,
     MAX_NOTE_CHARS, MAX_TODO_ITEMS, MAX_WIDGET_PRESETS, SUPPORTED_EXTENSIONS,
@@ -59,6 +60,7 @@ enum MonitorSelection {
 enum Page {
     Library,
     Widgets,
+    Taskbar,
     History,
     Schedule,
     Settings,
@@ -98,6 +100,7 @@ pub struct OxideWallApp {
     dock_label_draft: String,
     dock_path_draft: String,
     preview_drag: Option<(usize, Vec2)>,
+    taskbar_preview_max: bool,
     rule_exe_draft: String,
     rule_action_draft: AppRuleAction,
     focus_search_next: bool,
@@ -155,6 +158,7 @@ impl OxideWallApp {
             dock_label_draft: String::new(),
             dock_path_draft: String::new(),
             preview_drag: None,
+            taskbar_preview_max: false,
             rule_exe_draft: String::new(),
             rule_action_draft: AppRuleAction::Pause,
             focus_search_next: false,
@@ -430,6 +434,22 @@ impl OxideWallApp {
         }
     }
 
+    fn save_and_reload_taskbar(&mut self) {
+        if let Err(e) = self.config.save() {
+            self.notice = Some(Notice {
+                text: e,
+                is_error: true,
+            });
+            return;
+        }
+        if let Err(e) = ipc::send_command(&IpcCommand::ReloadTaskbar) {
+            self.notice = Some(Notice {
+                text: e,
+                is_error: true,
+            });
+        }
+    }
+
     fn save_and_reload(&mut self) {
         if let Err(e) = self.config.save() {
             self.notice = Some(Notice {
@@ -653,13 +673,19 @@ impl OxideWallApp {
                 ui.add_space(16.0);
 
                 // Primary navigation rail
-                let nav_items: [(Page, &str, Option<String>, fn(&egui::Painter, egui::Rect, Color32)); 5] = [
+                let nav_items: [(Page, &str, Option<String>, fn(&egui::Painter, egui::Rect, Color32)); 6] = [
                     (Page::Library, "Library", Some(format!("{lib_count}")), icons::paint_grid),
                     (
                         Page::Widgets,
                         "Widgets",
                         if wid_count > 0 { Some(format!("{wid_count}/12")) } else { None },
                         icons::paint_widgets,
+                    ),
+                    (
+                        Page::Taskbar,
+                        "Taskbar",
+                        if self.config.taskbar.enabled { Some("ON".to_string()) } else { None },
+                        icons::paint_taskbar,
                     ),
                     (
                         Page::History,
@@ -676,6 +702,9 @@ impl OxideWallApp {
                     if sidebar_nav_item(ui, active, label, badge.as_deref(), icon_fn).clicked() {
                         if page == Page::Widgets && self.page != Page::Widgets {
                             self.config.widgets = Config::load().widgets;
+                        }
+                        if page == Page::Taskbar && self.page != Page::Taskbar {
+                            self.config.taskbar = Config::load().taskbar;
                         }
                         self.page = page;
                     }
@@ -3113,6 +3142,351 @@ impl OxideWallApp {
         }
     }
 
+    fn render_taskbar_page(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Taskbar")
+                        .size(16.0_f32)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Native Win32 taskbar styling and floating rounded dock. No explorer injection.")
+                        .color(TEXT_SECONDARY)
+                        .small(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Restore default")
+                                .color(TEXT_SECONDARY)
+                                .size(11.5_f32),
+                        )
+                        .fill(BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                        .rounding(Rounding::same(R_CONTROL)),
+                    )
+                    .clicked()
+                {
+                    self.config.taskbar = TaskbarConfig::default();
+                    changed = true;
+                }
+                ui.add_space(8.0);
+                if toggle_switch(ui, &mut self.config.taskbar.enabled).changed() {
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(if self.config.taskbar.enabled {
+                        "Active"
+                    } else {
+                        "Off"
+                    })
+                    .color(if self.config.taskbar.enabled {
+                        STATUS_LIVE
+                    } else {
+                        TEXT_MUTED
+                    })
+                    .small()
+                    .strong(),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Live miniature preview strip
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                .rounding(Rounding::same(R_CARD))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("PREVIEW")
+                                .color(TEXT_MUTED)
+                                .size(10.5_f32)
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if chip(ui, self.taskbar_preview_max, "Maximized").clicked() {
+                                self.taskbar_preview_max = true;
+                            }
+                            if chip(ui, !self.taskbar_preview_max, "Desktop").clicked() {
+                                self.taskbar_preview_max = false;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    let pw = ui.available_width().max(260.0);
+                    let ph = 86.0_f32;
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(pw, ph), egui::Sense::hover());
+                    let p = ui.painter_at(rect);
+
+                    // Simulated desktop or maximized window backdrop
+                    if self.taskbar_preview_max {
+                        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(30, 34, 44));
+                        let titlebar = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(rect.right(), rect.top() + 18.0),
+                        );
+                        p.rect_filled(
+                            titlebar,
+                            Rounding {
+                                nw: 6.0,
+                                ne: 6.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            },
+                            Color32::from_rgb(22, 25, 33),
+                        );
+                    } else {
+                        p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(16, 26, 40));
+                        // Subtle wallpaper horizon accent glow
+                        p.circle_filled(
+                            egui::pos2(rect.left() + pw * 0.25, rect.top() + ph * 0.85),
+                            62.0,
+                            Color32::from_rgba_unmultiplied(232, 106, 31, 46),
+                        );
+                        p.circle_filled(
+                            egui::pos2(rect.left() + pw * 0.72, rect.top() + ph * 0.55),
+                            74.0,
+                            Color32::from_rgba_unmultiplied(56, 152, 232, 42),
+                        );
+                    }
+                    p.rect_stroke(
+                        rect,
+                        Rounding::same(6.0),
+                        Stroke::new(1.0_f32, BORDER_STRONG),
+                    );
+
+                    let active_app = if self.taskbar_preview_max && self.config.taskbar.dynamic_maximized {
+                        self.config.taskbar.maximized
+                    } else {
+                        self.config.taskbar.desktop
+                    };
+
+                    let bar_h = 30.0_f32;
+                    let (mx, my, rad) = if self.config.taskbar.enabled && self.config.taskbar.floating {
+                        let scale = 0.55_f32;
+                        (
+                            (self.config.taskbar.margin_x as f32 * scale).min(pw * 0.25),
+                            (self.config.taskbar.margin_y as f32 * 0.8).min(8.0),
+                            (self.config.taskbar.corner_radius as f32 * 0.75).min(bar_h * 0.5),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+
+                    let bar_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + mx, rect.bottom() - bar_h - my),
+                        egui::pos2(rect.right() - mx, rect.bottom() - my),
+                    );
+
+                    let (fill, border_col) = if !self.config.taskbar.enabled
+                        || active_app.style == TaskbarStyle::Default
+                    {
+                        (
+                            Color32::from_rgba_unmultiplied(26, 29, 36, 235),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+                        )
+                    } else {
+                        let [r, g, b] = active_app.color;
+                        match active_app.style {
+                            TaskbarStyle::Default => unreachable!(),
+                            TaskbarStyle::Clear => (
+                                Color32::TRANSPARENT,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                            ),
+                            TaskbarStyle::Blur => (
+                                Color32::from_rgba_unmultiplied(r, g, b, (active_app.opacity as f32 * 0.72) as u8),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                            ),
+                            TaskbarStyle::Acrylic => (
+                                Color32::from_rgba_unmultiplied(r, g, b, active_app.opacity.max(32)),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+                            ),
+                            TaskbarStyle::Tinted => (
+                                Color32::from_rgba_unmultiplied(r, g, b, active_app.opacity),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                            ),
+                        }
+                    };
+
+                    p.rect_filled(bar_rect, Rounding::same(rad), fill);
+                    p.rect_stroke(
+                        bar_rect,
+                        Rounding::same(rad),
+                        Stroke::new(1.0_f32, border_col),
+                    );
+
+                    // Mock centered app icons + right clock
+                    let icon_colors = [
+                        Color32::from_rgb(70, 160, 255),
+                        ACCENT,
+                        Color32::from_rgb(74, 222, 128),
+                        Color32::from_rgb(186, 130, 255),
+                        Color32::from_rgb(238, 240, 244),
+                    ];
+                    let total_w = icon_colors.len() as f32 * 18.0 - 6.0;
+                    let start_x = bar_rect.center().x - total_w * 0.5;
+                    for (i, c) in icon_colors.into_iter().enumerate() {
+                        let ir = egui::Rect::from_center_size(
+                            egui::pos2(start_x + i as f32 * 18.0 + 6.0, bar_rect.center().y),
+                            Vec2::splat(11.0),
+                        );
+                        p.rect_filled(ir, Rounding::same(2.5), c);
+                    }
+                    p.text(
+                        egui::pos2(bar_rect.right() - 12.0, bar_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "12:48",
+                        egui::FontId::monospace(9.5),
+                        TEXT_SECONDARY,
+                    );
+                });
+
+            ui.add_space(10.0);
+
+            // Desktop appearance card
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                .rounding(Rounding::same(R_CARD))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Desktop appearance")
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Style used when no window is maximized on that monitor.")
+                            .color(TEXT_SECONDARY)
+                            .small(),
+                    );
+                    ui.add_space(8.0);
+                    if taskbar_appearance_controls(ui, &mut self.config.taskbar.desktop) {
+                        changed = true;
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            // Dynamic maximized rule card
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                .rounding(Rounding::same(R_CARD))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if setting_row_toggle(
+                        ui,
+                        "Switch when a window is maximized",
+                        "Evaluated per monitor so secondary displays on the desktop keep their own style.",
+                        &mut self.config.taskbar.dynamic_maximized,
+                    ) {
+                        changed = true;
+                    }
+                    if self.config.taskbar.dynamic_maximized {
+                        ui.add_space(8.0);
+                        if taskbar_appearance_controls(ui, &mut self.config.taskbar.maximized) {
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            // Floating / rounded dock card
+            egui::Frame::none()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+                .rounding(Rounding::same(R_CARD))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if setting_row_toggle(
+                        ui,
+                        "Floating rounded dock",
+                        "Clips primary and secondary taskbars into a rounded pill with outer margins.",
+                        &mut self.config.taskbar.floating,
+                    ) {
+                        changed = true;
+                    }
+                    if self.config.taskbar.floating {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Presets").color(TEXT_MUTED).small());
+                            for (label, r, mx, my) in [
+                                ("Flush", 0u16, 0u16, 0u16),
+                                ("Soft pill", 12, 12, 4),
+                                ("Floating dock", 18, 84, 5),
+                                ("Compact", 20, 180, 6),
+                            ] {
+                                let selected = self.config.taskbar.corner_radius == r
+                                    && self.config.taskbar.margin_x == mx
+                                    && self.config.taskbar.margin_y == my;
+                                if chip(ui, selected, label).clicked() {
+                                    self.config.taskbar.corner_radius = r;
+                                    self.config.taskbar.margin_x = mx;
+                                    self.config.taskbar.margin_y = my;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let mut cr = self.config.taskbar.corner_radius as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut cr, 0..=32).text("Corner radius (px)"))
+                            .changed()
+                        {
+                            self.config.taskbar.corner_radius = cr as u16;
+                            changed = true;
+                        }
+                        let mut mx = self.config.taskbar.margin_x as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut mx, 0..=240).text("Side margin (px)"))
+                            .changed()
+                        {
+                            self.config.taskbar.margin_x = mx as u16;
+                            changed = true;
+                        }
+                        let mut my = self.config.taskbar.margin_y as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut my, 0..=16).text("Vertical margin (px)"))
+                            .changed()
+                        {
+                            self.config.taskbar.margin_y = my as u16;
+                            changed = true;
+                        }
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Turning this off or exiting OxideWall restores the Windows taskbar immediately. On some Windows 11 builds, Explorer may draw a faint system tint above Clear unless floating margins clip the top hairline.")
+                    .color(TEXT_MUTED)
+                    .size(11.0_f32),
+            );
+        });
+
+        if changed {
+            self.save_and_reload_taskbar();
+        }
+    }
+
     fn render_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
             RichText::new("Settings")
@@ -3505,6 +3879,7 @@ impl eframe::App for OxideWallApp {
                 match self.page {
                     Page::Library => self.render_library_page(ui, ctx),
                     Page::Widgets => self.render_widgets_page(ui),
+                    Page::Taskbar => self.render_taskbar_page(ui),
                     Page::History => self.render_history_page(ui),
                     Page::Schedule => self.render_schedule_page(ui),
                     Page::Settings => self.render_settings_page(ui, ctx),
@@ -4013,6 +4388,63 @@ fn sidebar_nav_item(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+fn taskbar_appearance_controls(ui: &mut egui::Ui, app: &mut TaskbarAppearance) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Style").color(TEXT_MUTED).small());
+        for &style in TaskbarStyle::ALL {
+            if chip(ui, app.style == style, style.label()).clicked() {
+                app.style = style;
+                changed = true;
+            }
+        }
+    });
+    if app.style.uses_color() {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Tint").color(TEXT_MUTED).small());
+            if ui.color_edit_button_srgb(&mut app.color).changed() {
+                changed = true;
+            }
+            for swatch in [
+                [14u8, 17, 24],
+                [24, 24, 28],
+                [16, 32, 48],
+                [42, 22, 34],
+                [232, 106, 31],
+                [0, 200, 255],
+            ] {
+                let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                let active = app.color == swatch;
+                let (sr, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                ui.painter().rect_filled(sr, Rounding::same(4.0), c);
+                ui.painter().rect_stroke(
+                    sr,
+                    Rounding::same(4.0),
+                    Stroke::new(
+                        if active { 2.0_f32 } else { 1.0_f32 },
+                        if active { TEXT_PRIMARY } else { BORDER_STRONG },
+                    ),
+                );
+                if resp.clicked() {
+                    app.color = swatch;
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut op = app.opacity as i32;
+        if ui
+            .add(egui::Slider::new(&mut op, 0..=255).text("Opacity"))
+            .changed()
+        {
+            app.opacity = op as u8;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {

@@ -189,6 +189,19 @@ pub fn paint_settings(p: &Painter, rect: Rect, color: Color32) {
     p.circle_stroke(c, r_hole, stroke);
 }
 
+pub fn paint_taskbar(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.42;
+    let stroke = Stroke::new(1.3_f32, color);
+    let screen = Rect::from_center_size(c, vec2(s * 2.0, s * 1.56));
+    p.rect_stroke(screen, 2.0, stroke);
+    let bar = Rect::from_min_max(
+        pos2(screen.left() + 2.2, screen.bottom() - 4.8),
+        pos2(screen.right() - 2.2, screen.bottom() - 2.0),
+    );
+    p.rect_filled(bar, 1.0, color);
+}
+
 pub fn icon_size() -> Vec2 {
     vec2(16.0, 16.0)
 }

@@ -589,6 +589,97 @@ pub struct AppRule {
     pub action: AppRuleAction,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum TaskbarStyle {
+    Default,
+    #[default]
+    Clear,
+    Blur,
+    Acrylic,
+    Tinted,
+}
+
+impl TaskbarStyle {
+    pub const ALL: &'static [TaskbarStyle] = &[
+        TaskbarStyle::Default,
+        TaskbarStyle::Clear,
+        TaskbarStyle::Blur,
+        TaskbarStyle::Acrylic,
+        TaskbarStyle::Tinted,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskbarStyle::Default => "Default",
+            TaskbarStyle::Clear => "Clear",
+            TaskbarStyle::Blur => "Blur",
+            TaskbarStyle::Acrylic => "Acrylic",
+            TaskbarStyle::Tinted => "Tinted",
+        }
+    }
+
+    pub fn uses_color(self) -> bool {
+        matches!(
+            self,
+            TaskbarStyle::Blur | TaskbarStyle::Acrylic | TaskbarStyle::Tinted
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskbarAppearance {
+    pub style: TaskbarStyle,
+    pub color: [u8; 3],
+    pub opacity: u8,
+}
+
+impl Default for TaskbarAppearance {
+    fn default() -> Self {
+        Self {
+            style: TaskbarStyle::Clear,
+            color: [14, 17, 24],
+            opacity: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskbarConfig {
+    pub enabled: bool,
+    pub desktop: TaskbarAppearance,
+    pub dynamic_maximized: bool,
+    pub maximized: TaskbarAppearance,
+    pub floating: bool,
+    pub corner_radius: u16,
+    pub margin_x: u16,
+    pub margin_y: u16,
+}
+
+impl Default for TaskbarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            desktop: TaskbarAppearance {
+                style: TaskbarStyle::Clear,
+                color: [14, 17, 24],
+                opacity: 110,
+            },
+            dynamic_maximized: true,
+            maximized: TaskbarAppearance {
+                style: TaskbarStyle::Acrylic,
+                color: [18, 20, 26],
+                opacity: 205,
+            },
+            floating: false,
+            corner_radius: 14,
+            margin_x: 12,
+            margin_y: 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
@@ -607,6 +698,7 @@ pub struct Config {
     pub start_on_boot: bool,
     pub schedule: ScheduleConfig,
     pub widgets: WidgetsConfig,
+    pub taskbar: TaskbarConfig,
     pub widget_presets: Vec<WidgetPreset>,
     pub monitors: Vec<MonitorConfig>,
     pub history: Vec<PathBuf>,
@@ -634,6 +726,7 @@ impl Default for Config {
             start_on_boot: false,
             schedule: ScheduleConfig::default(),
             widgets: WidgetsConfig::default(),
+            taskbar: TaskbarConfig::default(),
             widget_presets: Vec::new(),
             monitors: Vec::new(),
             history: Vec::new(),
@@ -802,6 +895,9 @@ impl Config {
             cfg.widgets.note_text = cfg.widgets.note_text.chars().take(MAX_NOTE_CHARS).collect();
         }
         cfg.widgets.todos.truncate(MAX_TODO_ITEMS);
+        cfg.taskbar.corner_radius = cfg.taskbar.corner_radius.min(32);
+        cfg.taskbar.margin_x = cfg.taskbar.margin_x.min(240);
+        cfg.taskbar.margin_y = cfg.taskbar.margin_y.min(16);
         cfg.schedule.interval_minutes = cfg.schedule.interval_minutes.max(1);
         for slot in &mut cfg.schedule.time_slots {
             slot.start_hour = slot.start_hour.min(23);

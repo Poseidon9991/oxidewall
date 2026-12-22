@@ -52,6 +52,7 @@ use tray::{TrayAction, TrayController, WM_APP_TRAY};
 use widgets::{WidgetManager, WM_APP_WIDGET_SAVE};
 use win32::desktop::{refresh_desktop, resolve_desktop_attachment, DesktopAttachment, HostWindow};
 use win32::monitor::{enumerate_monitors, spanning_monitor, MonitorInfo};
+use win32::taskbar::TaskbarController;
 use win32::watcher::{
     evaluate_occlusion, foreground_exe_name, is_on_battery, OcclusionWatcher, WM_APP_EVAL_OCCLUSION,
 };
@@ -67,6 +68,7 @@ const TIMER_LOCKSCREEN: usize = 2;
 const TIMER_SCHEDULE: usize = 3;
 const TIMER_RETRY_ATTACH: usize = 4;
 const TIMER_WIDGETS: usize = 5;
+const TIMER_TASKBAR: usize = 6;
 
 struct MonitorSlot {
     info: MonitorInfo,
@@ -95,6 +97,7 @@ struct DaemonState {
     media: Option<Arc<MediaController>>,
     audio: Option<AudioController>,
     widgets: Option<WidgetManager>,
+    taskbar: TaskbarController,
     quitting: bool,
 }
 
@@ -356,6 +359,15 @@ impl DaemonState {
                 }
             }
         }
+        if self.config.taskbar.enabled && self.config.taskbar.dynamic_maximized {
+            let maximized_flags = if !self.config.pause_on_fullscreen && self.config.pause_on_maximized
+            {
+                self.slots.iter().map(|s| s.occluded).collect::<Vec<_>>()
+            } else {
+                evaluate_occlusion(&monitors, false, true)
+            };
+            self.taskbar.update_maximized(&monitors, &maximized_flags);
+        }
         self.sync_pause_states();
     }
 
@@ -616,9 +628,31 @@ impl DaemonState {
             tray.set_edit_widgets_checked(self.config.widgets.edit_mode);
         }
         self.reload_widgets_only();
+        self.reload_taskbar_only();
         self.rebuild_monitors();
         if self.config.schedule.mode == ScheduleMode::TimeOfDay {
             self.run_schedule_tick();
+        }
+    }
+
+    fn reload_taskbar_only(&mut self) {
+        let fresh = Config::load();
+        self.config.taskbar = fresh.taskbar;
+        self.taskbar.apply_config(&self.config.taskbar);
+        self.arm_taskbar_timer();
+        if self.config.taskbar.enabled && self.config.taskbar.dynamic_maximized {
+            let monitors: Vec<MonitorInfo> = self.slots.iter().map(|s| s.info.clone()).collect();
+            let maximized_flags = evaluate_occlusion(&monitors, false, true);
+            self.taskbar.update_maximized(&monitors, &maximized_flags);
+        }
+    }
+
+    fn arm_taskbar_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.control_hwnd, TIMER_TASKBAR);
+            if self.taskbar.needs_guard_timer() {
+                let _ = SetTimer(self.control_hwnd, TIMER_TASKBAR, 500, None);
+            }
         }
     }
 
@@ -786,6 +820,10 @@ impl DaemonState {
                     self.reload_widgets_only();
                     IpcResponse::Ok
                 }
+                IpcCommand::ReloadTaskbar => {
+                    self.reload_taskbar_only();
+                    IpcResponse::Ok
+                }
                 IpcCommand::SetWidgetEditMode { enabled } => {
                     self.set_widget_edit_mode(enabled);
                     IpcResponse::Ok
@@ -850,6 +888,8 @@ unsafe extern "system" fn control_wnd_proc(
     let state = &mut *ptr;
     if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
         state.rebuild_monitors();
+        state.taskbar.invalidate_and_reapply();
+        state.arm_taskbar_timer();
         if state.config.schedule.mode == ScheduleMode::TimeOfDay {
             state.run_schedule_tick();
         }
@@ -915,6 +955,9 @@ unsafe extern "system" fn control_wnd_proc(
                         w.tick(!all_paused);
                     }
                 }
+                TIMER_TASKBAR => {
+                    state.taskbar.refresh_guard();
+                }
                 TIMER_RETRY_ATTACH => {
                     let _ = KillTimer(hwnd, TIMER_RETRY_ATTACH);
                     if state.attachment.is_none() {
@@ -951,6 +994,7 @@ unsafe extern "system" fn control_wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             state.rebuild_monitors();
+            state.taskbar.invalidate_and_reapply();
             if state.config.schedule.mode == ScheduleMode::TimeOfDay {
                 state.run_schedule_tick();
             }
@@ -1034,6 +1078,7 @@ fn run_daemon() -> Result<(), String> {
         media: None,
         audio: None,
         widgets: None,
+        taskbar: TaskbarController::new(),
         quitting: false,
     });
 
@@ -1053,6 +1098,13 @@ fn run_daemon() -> Result<(), String> {
     })
     .ok();
     state.arm_widget_timer();
+    state.taskbar.apply_config(&state.config.taskbar);
+    state.arm_taskbar_timer();
+    if state.config.taskbar.enabled && state.config.taskbar.dynamic_maximized {
+        let monitors: Vec<MonitorInfo> = state.slots.iter().map(|s| s.info.clone()).collect();
+        let maximized_flags = evaluate_occlusion(&monitors, false, true);
+        state.taskbar.update_maximized(&monitors, &maximized_flags);
+    }
     if state.config.schedule.mode == ScheduleMode::TimeOfDay {
         state.run_schedule_tick();
     }
@@ -1079,6 +1131,7 @@ fn run_daemon() -> Result<(), String> {
         let _ = SetWindowLongPtrW(control_hwnd, GWLP_USERDATA, 0);
     }
     state.tray.take();
+    state.taskbar.restore_all();
     state.widgets.take();
     state.audio.take();
     state.media.take();
