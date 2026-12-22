@@ -2378,8 +2378,31 @@ impl OxideWallApp {
                 );
                 let painter = ui.painter_at(rect);
 
-                // Desktop 16:9 canvas backdrop
+                // Desktop 16:9 canvas backdrop (live active wallpaper thumbnail if cached)
                 painter.rect_filled(rect, Rounding::same(8.0), Color32::from_rgb(13, 17, 25));
+                let active_thumb_id = self
+                    .monitors
+                    .first()
+                    .and_then(|m| m.video_path.as_deref())
+                    .map(PathBuf::from)
+                    .or_else(|| self.config.monitors.first().map(|m| m.video_path.clone()))
+                    .and_then(|p| match self.thumb_cache.get(&p) {
+                        Some(ThumbState::Ready(tex)) => Some(tex.id()),
+                        _ => None,
+                    });
+                if let Some(tex_id) = active_thumb_id {
+                    painter.image(
+                        tex_id,
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                    );
+                    painter.rect_filled(
+                        rect,
+                        Rounding::same(8.0),
+                        Color32::from_rgba_unmultiplied(10, 14, 22, 95),
+                    );
+                }
                 painter.rect_stroke(
                     rect,
                     Rounding::same(8.0),
@@ -2445,7 +2468,12 @@ impl OxideWallApp {
                     }
                     let st = self.config.widgets.effective_style(p);
                     let sc_pct = self.config.widgets.effective_scale(p) as f32 / 100.0;
-                    let (bw, bh) = crate::widgets::preview_size_for(slot, st, vis_mode);
+                    let (bw, bh) = crate::widgets::preview_size_for_dock(
+                        slot,
+                        st,
+                        vis_mode,
+                        self.config.widgets.dock_items.len(),
+                    );
                     let w_px = bw as f32 * dpi_scale * sc_pct;
                     let h_px = bh as f32 * dpi_scale * sc_pct;
                     let min_p = egui::pos2(rect.left() + p.x as f32 * sx, rect.top() + p.y as f32 * sy);

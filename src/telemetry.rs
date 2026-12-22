@@ -10,20 +10,27 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::Storage::FileSystem::{SearchPathW, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, SW_SHOWNORMAL};
 
 pub const SPARKLINE_POINTS: usize = 28;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -132,23 +139,44 @@ unsafe fn read_if_totals() -> (u64, u64, String) {
     let mut total_out = 0u64;
     let mut best_name = String::new();
     let mut best_bytes = 0u64;
-    for row in rows {
-        if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
-            continue;
-        }
-        if row.OperStatus.0 != IF_OPER_STATUS_UP {
-            continue;
-        }
-        let sum = row.InOctets.saturating_add(row.OutOctets);
-        if sum == 0 {
-            continue;
-        }
-        total_in = total_in.saturating_add(row.InOctets);
-        total_out = total_out.saturating_add(row.OutOctets);
-        if sum > best_bytes {
-            best_bytes = sum;
+
+    // Pass 1: physical hardware interfaces only (bit 0 = HardwareInterface, bit 1 = FilterInterface).
+    // Skipping FilterInterface avoids double/triple-counting WFP/QoS light-weight filter layers.
+    for pass in 0..2 {
+        for row in rows {
+            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
+                continue;
+            }
+            if row.OperStatus.0 != IF_OPER_STATUS_UP {
+                continue;
+            }
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if is_filter {
+                continue;
+            }
+            if pass == 0 && !is_hardware {
+                continue;
+            }
+            let sum = row.InOctets.saturating_add(row.OutOctets);
+            if sum == 0 {
+                continue;
+            }
             let len = row.Alias.iter().position(|&c| c == 0).unwrap_or(row.Alias.len());
-            best_name = String::from_utf16_lossy(&row.Alias[..len]);
+            let alias = String::from_utf16_lossy(&row.Alias[..len]);
+            if alias.contains("-WFP") || alias.contains("-QoS") || alias.contains("LightWeight Filter") {
+                continue;
+            }
+            total_in = total_in.saturating_add(row.InOctets);
+            total_out = total_out.saturating_add(row.OutOctets);
+            if sum > best_bytes {
+                best_bytes = sum;
+                best_name = alias;
+            }
+        }
+        if best_bytes > 0 {
+            break;
         }
     }
     FreeMibTable(table_ptr as *const c_void);
@@ -602,6 +630,120 @@ pub fn launch_shortcut(path: &Path) {
     }
 }
 
+fn resolve_icon_target(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || path.exists() {
+        return trimmed.to_string();
+    }
+    // Resolve bare executable names like "explorer.exe", "taskmgr.exe", "wt.exe" via PATH.
+    let wide = to_wide(trimmed);
+    let mut buf = vec![0u16; 520];
+    let n = unsafe {
+        SearchPathW(
+            PCWSTR::null(),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            Some(&mut buf),
+            None,
+        )
+    };
+    if n > 0 && (n as usize) < buf.len() {
+        return String::from_utf16_lossy(&buf[..n as usize]);
+    }
+    trimmed.to_string()
+}
+
+pub fn extract_shell_icon_pbgra(path: &Path, size: i32) -> Option<DecodedPhoto> {
+    let target = resolve_icon_target(path);
+    if target.is_empty() {
+        return None;
+    }
+    let sz = size.clamp(16, 64);
+    let wide = to_wide(&target);
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || sfi.hIcon.is_invalid() {
+            return None;
+        }
+        let hicon = sfi.hIcon;
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sz,
+                biHeight: -sz,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.is_invalid() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            let _ = DestroyIcon(hicon);
+            return None;
+        };
+        if dib.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(dc);
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+        let byte_len = (sz * sz * 4) as usize;
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        let old = SelectObject(dc, HGDIOBJ(dib.0));
+        let drawn = DrawIconEx(dc, 0, 0, hicon, sz, sz, 0, None, DI_NORMAL).is_ok();
+        let _ = GdiFlush();
+
+        let mut data = vec![0u8; byte_len];
+        if drawn {
+            std::ptr::copy_nonoverlapping(bits as *const u8, data.as_mut_ptr(), byte_len);
+            let any_alpha = data.chunks_exact(4).any(|p| p[3] > 0);
+            if any_alpha {
+                // DrawIconEx writes straight BGRA for 32-bit alpha icons; premultiply for RgbaCanvas.
+                for px in data.chunks_exact_mut(4) {
+                    let a = px[3] as f32 / 255.0;
+                    px[0] = ((px[0] as f32) * a).round().min(255.0) as u8;
+                    px[1] = ((px[1] as f32) * a).round().min(255.0) as u8;
+                    px[2] = ((px[2] as f32) * a).round().min(255.0) as u8;
+                }
+            } else {
+                for px in data.chunks_exact_mut(4) {
+                    if px[0] > 0 || px[1] > 0 || px[2] > 0 {
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(dc);
+        let _ = DestroyIcon(hicon);
+
+        let non_empty = data.chunks_exact(4).any(|p| p[3] > 16);
+        if drawn && non_empty {
+            Some(DecodedPhoto { w: sz, h: sz, data })
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,9 +762,23 @@ mod tests {
         let mut net = NetworkSampler::default();
         net.sample();
         assert!(!net.snapshot.adapter_name.is_empty(), "expected active network adapter");
+        assert!(
+            !net.snapshot.adapter_name.contains("-WFP") && !net.snapshot.adapter_name.contains("-QoS"),
+            "adapter name should not be a filter layer: {}",
+            net.snapshot.adapter_name
+        );
         let gpu = GpuSampler::new();
         assert!(!gpu.snapshot.name.is_empty());
         assert!(gpu.snapshot.load_pct <= 100);
         assert!(gpu.snapshot.vram_pct <= 100);
+    }
+
+    #[test]
+    fn shell_icon_extraction_succeeds_for_explorer() {
+        let icon = extract_shell_icon_pbgra(Path::new("explorer.exe"), 32);
+        assert!(icon.is_some(), "expected explorer.exe shell icon");
+        let im = icon.unwrap();
+        assert_eq!((im.w, im.h), (32, 32));
+        assert!(im.data.chunks_exact(4).any(|p| p[3] > 100));
     }
 }

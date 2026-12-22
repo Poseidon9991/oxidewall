@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
@@ -25,15 +27,16 @@ use windows::Win32::System::SystemInformation::{
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, MoveWindow,
-    PostMessageW, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, UpdateLayeredWindow, GWLP_USERDATA,
-    GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT, HWND_BOTTOM, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVING,
-    WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
+    UpdateLayeredWindow, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT,
+    HWND_BOTTOM, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST,
+    WM_PAINT, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -44,11 +47,66 @@ use crate::config::{
 };
 use crate::media::{progress_fraction, MediaCommand, MediaSnapshot};
 use crate::telemetry::{
-    decode_photo_wic, format_rate_compact, launch_shortcut, DecodedPhoto, GpuSampler,
-    NetworkSampler,
+    decode_photo_wic, extract_shell_icon_pbgra, format_rate_compact, launch_shortcut, DecodedPhoto,
+    GpuSampler, NetworkSampler,
 };
 
 pub const WM_APP_WIDGET_SAVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 5;
+const WM_APP_TODO_ENTER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+const VK_RETURN: usize = 0x0D;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+
+static ORIG_TODO_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBeep(u_type: u32) -> i32;
+}
+
+unsafe extern "system" fn todo_edit_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN && wparam.0 == VK_RETURN {
+        if let Ok(parent) = GetParent(hwnd) {
+            if !parent.is_invalid() {
+                let _ = PostMessageW(parent, WM_APP_TODO_ENTER, WPARAM(0), LPARAM(0));
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_CHAR && wparam.0 == VK_RETURN {
+        return LRESULT(0);
+    }
+    let orig = ORIG_TODO_EDIT_PROC.load(Ordering::Relaxed);
+    if orig != 0 {
+        let f: WNDPROC = Some(std::mem::transmute(orig));
+        CallWindowProcW(f, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn subclass_todo_edit(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let prev = SetWindowLongPtrW(
+        hwnd,
+        GWLP_WNDPROC,
+        todo_edit_wnd_proc as *const () as usize as isize,
+    );
+    if prev != 0 {
+        let _ = ORIG_TODO_EDIT_PROC.compare_exchange(
+            0,
+            prev,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
 
 const WIDGET_CLASS_NAME: PCWSTR = w!("OxideWallWidgetWindow");
 const EDIT_NOTE_ID: usize = 1001;
@@ -684,7 +742,12 @@ impl WidgetKind {
     }
 }
 
-pub fn preview_size_for(slot: usize, style: WidgetStyle, vis_mode: VisualizerMode) -> (i32, i32) {
+pub fn preview_size_for_dock(
+    slot: usize,
+    style: WidgetStyle,
+    vis_mode: VisualizerMode,
+    dock_count: usize,
+) -> (i32, i32) {
     let kind = match slot {
         0 => WidgetKind::Clock,
         1 => WidgetKind::SysMon,
@@ -699,7 +762,7 @@ pub fn preview_size_for(slot: usize, style: WidgetStyle, vis_mode: VisualizerMod
         10 => WidgetKind::Dock,
         _ => WidgetKind::Photo,
     };
-    base_size_for(kind, style, vis_mode)
+    base_size_for_state(kind, style, vis_mode, 2, dock_count)
 }
 
 fn base_size_for_drives(
@@ -904,6 +967,7 @@ struct WidgetShared {
     net: NetworkSampler,
     gpu: GpuSampler,
     photo_cache: Option<PhotoCache>,
+    dock_icon_cache: HashMap<(std::path::PathBuf, i32), Option<DecodedPhoto>>,
     media: MediaSnapshot,
     media_hits: Vec<MediaHit>,
     on_media_cmd: Box<dyn Fn(MediaCommand)>,
@@ -2408,6 +2472,9 @@ impl WidgetShared {
         if elapsed >= self.pomo.remaining_secs {
             self.pomo.running = false;
             self.pomo.last_tick = None;
+            unsafe {
+                let _ = MessageBeep(MB_ICONINFORMATION);
+            }
             if self.pomo.is_break {
                 self.pomo.is_break = false;
                 self.pomo.remaining_secs = self.cfg.pomodoro_minutes.max(1) * 60;
@@ -5512,29 +5579,42 @@ impl WidgetShared {
                     if pal.frameless { 145 } else { 200 },
                 );
 
-                // Stylized monogram badge circle/square
-                let initial = sc_item
-                    .label
-                    .chars()
-                    .next()
-                    .unwrap_or('•')
-                    .to_uppercase()
-                    .to_string();
-                let icon_cx = (br.left + br.right) as f32 * 0.5;
-                let icon_cy = br.top as f32 + sc(18, scale) as f32;
-                let icon_r = sc(11, scale) as f32;
-                cv.draw_aa_circle_fill(icon_cx, icon_cy, icon_r, pal.accent, 235);
-                cv.draw_alpha_text(
-                    sdc,
-                    f.badge,
-                    &initial,
-                    mk_rect(br.left, br.top + sc(6, scale), br.right, br.top + sc(30, scale)),
-                    on_accent,
-                    255,
-                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                    0,
-                    false,
-                );
+                let icon_sz = sc(24, scale).clamp(16, 48);
+                let icon_key = (sc_item.path.clone(), icon_sz);
+                let cached_icon = self
+                    .dock_icon_cache
+                    .entry(icon_key)
+                    .or_insert_with(|| extract_shell_icon_pbgra(&sc_item.path, icon_sz))
+                    .clone();
+                if let Some(ref icon_img) = cached_icon {
+                    let il = (br.left + br.right - icon_sz) / 2;
+                    let it = br.top + sc(6, scale);
+                    cv.blit_pbgra_centered(icon_img, il, it, il + icon_sz, it + icon_sz, 0.0);
+                } else {
+                    // Fallback monogram badge if no shell icon is available
+                    let initial = sc_item
+                        .label
+                        .chars()
+                        .next()
+                        .unwrap_or('•')
+                        .to_uppercase()
+                        .to_string();
+                    let icon_cx = (br.left + br.right) as f32 * 0.5;
+                    let icon_cy = br.top as f32 + sc(18, scale) as f32;
+                    let icon_r = sc(11, scale) as f32;
+                    cv.draw_aa_circle_fill(icon_cx, icon_cy, icon_r, pal.accent, 235);
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &initial,
+                        mk_rect(br.left, br.top + sc(6, scale), br.right, br.top + sc(30, scale)),
+                        on_accent,
+                        255,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        false,
+                    );
+                }
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
@@ -5757,6 +5837,20 @@ impl WidgetShared {
                     let top_b = CreateSolidBrush(pal.accent.to_colorref());
                     let _ = FillRect(hdc, &mk_rect(0, 0, w, sc(5, scale).max(3)), top_b);
                     let _ = DeleteObject(HGDIOBJ(top_b.0));
+                } else if pal.sakura || pal.ghibli {
+                    // Inner double-border frame for Sakura & Ghibli GDI cards
+                    let inner_col = if pal.sakura { pal.accent2 } else { pal.accent };
+                    let pen2 = CreatePen(PS_SOLID, 1, inner_col.to_colorref());
+                    let old_p2 = SelectObject(hdc, HGDIOBJ(pen2.0));
+                    let old_b2 = SelectObject(hdc, windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH));
+                    let m = sc(5, scale);
+                    let _ = RoundRect(hdc, m, m, w - m, h - m, sc(12, scale), sc(12, scale));
+                    let _ = SelectObject(hdc, old_b2);
+                    let _ = SelectObject(hdc, old_p2);
+                    let _ = DeleteObject(HGDIOBJ(pen2.0));
+                } else if pal.vapor {
+                    draw_line(hdc, sc(10, scale), h - sc(7, scale), w - sc(10, scale), h - sc(7, scale), pal.accent2.to_colorref(), 1);
+                    draw_line(hdc, sc(18, scale), h - sc(3, scale), w - sc(18, scale), h - sc(3, scale), pal.accent.to_colorref(), 1);
                 }
             } else if pal.minimal || pal.mond {
                 if self.cfg.edit_mode {
@@ -6470,6 +6564,12 @@ unsafe extern "system" fn widget_wnd_proc(
             SetBkColor(hdc, pal.input.to_colorref());
             LRESULT(brush.0 as isize)
         }
+        WM_APP_TODO_ENTER => {
+            if matches!(kind, WidgetKind::Desk | WidgetKind::Todo) && !shared.cfg.edit_mode {
+                shared.apply_desk_action(DeskAction::AddTodo, kind == WidgetKind::Todo);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             if !shared.syncing_note_text {
                 let id = (wparam.0 & 0xFFFF) as usize;
@@ -6636,6 +6736,7 @@ impl WidgetManager {
                 net: NetworkSampler::default(),
                 gpu: GpuSampler::new(),
                 photo_cache: None,
+                dock_icon_cache: HashMap::new(),
                 media: MediaSnapshot::default(),
                 media_hits: Vec::new(),
                 on_media_cmd: Box::new(on_media_cmd),
@@ -6911,6 +7012,7 @@ impl WidgetManager {
             )
             .unwrap_or_default();
             shared.todo_edit = todo_edit;
+            subclass_todo_edit(shared.todo_edit);
 
             let n_pad = sc(12, eff_n);
             shared.standalone_note_edit = CreateWindowExW(
@@ -6947,6 +7049,7 @@ impl WidgetManager {
                 None,
             )
             .unwrap_or_default();
+            subclass_todo_edit(shared.standalone_todo_edit);
 
             let mut mgr = Self {
                 shared,
@@ -7317,31 +7420,49 @@ fn paint_visualizer_contents(
             let used_w = bar_w * NUM_SPECTRUM_BARS as i32 + gap * (NUM_SPECTRUM_BARS as i32 - 1);
             let start_x = (w - used_w) / 2;
 
-            if pal.mond && pal.frameless {
-                // Editorial mirrored waveform expanding from center hairline
-                let mid_y = h / 2;
-                cv.fill_rect(start_x, mid_y, start_x + used_w, mid_y + 1, pal.accent, 110);
+            if (pal.mond && pal.frameless) || pal.vapor {
+                // Editorial mirrored waveform (Mond frameless & Vaporwave horizon mirror)
+                let mid_y = top_pad + avail_h / 2;
+                let line_col = if pal.vapor { pal.accent2 } else { pal.accent };
+                cv.fill_rect(start_x, mid_y, start_x + used_w, mid_y + 1, line_col, if spec.active_audio { 150 } else { 95 });
                 for i in 0..NUM_SPECTRUM_BARS {
                     let bx = start_x + i as i32 * (bar_w + gap);
                     let bh = ((avail_h as f32 * 0.48) * spec.bars[i].clamp(0.0, 1.0)) as i32;
                     let half_bh = bh.max(sc(2, scale));
                     let c = pal.accent.mix(pal.accent2, i as f32 / (NUM_SPECTRUM_BARS - 1) as f32);
-                    cv.fill_rounded_rect(bx, mid_y - half_bh, bx + bar_w, mid_y + half_bh, 1.5, c, 235);
+                    cv.fill_rounded_rect(
+                        bx,
+                        mid_y - half_bh,
+                        bx + bar_w,
+                        mid_y + half_bh,
+                        1.5,
+                        c,
+                        if spec.active_audio { 242 } else { 150 },
+                    );
                 }
             } else {
+                let active_alpha = if spec.active_audio { 248u8 } else { 150u8 };
                 for i in 0..NUM_SPECTRUM_BARS {
                     let bx = start_x + i as i32 * (bar_w + gap);
                     let frac = spec.bars[i].clamp(0.0, 1.0);
                     let peak_frac = spec.peaks[i].clamp(0.0, 1.0);
                     let bh = (avail_h as f32 * frac).round() as i32;
                     let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
-                    let top_col = if pal.robik {
+                    let top_col = if pal.robik || pal.sakura {
                         pal.accent3.mix(pal.accent2, t_x)
+                    } else if pal.ghibli {
+                        pal.accent.mix(pal.accent2, t_x)
                     } else {
                         pal.accent.mix(pal.accent2, t_x)
                     };
 
-                    if pal.segmented {
+                    if pal.manga {
+                        // Crisp black ink-outlined crimson/black comic bars
+                        let bar_h = bh.max(sc(4, scale));
+                        let fill_c = if i % 3 == 0 { pal.accent } else { Rgb::new(22, 22, 26) };
+                        cv.fill_rect(bx, base_y - bar_h, bx + bar_w, base_y, fill_c, active_alpha);
+                        cv.stroke_rounded_rect(bx, base_y - bar_h, bx + bar_w, base_y, 0.0, 1.1, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    } else if pal.segmented {
                         let seg_h = sc(4, scale).max(3);
                         let seg_gap = sc(2, scale).max(1);
                         let max_segs = (avail_h / (seg_h + seg_gap)).max(1);
@@ -7351,7 +7472,7 @@ fn paint_visualizer_contents(
                             let sy0 = sy1 - seg_h;
                             if sg < lit {
                                 let sc_col = pal.accent.mix(pal.accent2, sg as f32 / max_segs as f32);
-                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, sc_col, 248);
+                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, sc_col, active_alpha);
                             } else {
                                 cv.fill_rect(bx, sy0, bx + bar_w, sy1, pal.track, 65);
                             }
@@ -7368,7 +7489,7 @@ fn paint_visualizer_contents(
                                 (bar_w as f32 * 0.35).min(3.5),
                                 top_col,
                                 pal.accent,
-                                245,
+                                active_alpha,
                                 false,
                             );
                         }

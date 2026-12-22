@@ -148,7 +148,7 @@ Use these commands to confirm the counts referenced in this document:
 cargo test --quiet
 ```
 
-The suite reports 34 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
+The suite reports 35 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
 
 ## Project layout
 
