@@ -163,13 +163,30 @@ pub fn paint_schedule(p: &Painter, rect: Rect, color: Color32) {
 
 pub fn paint_settings(p: &Painter, rect: Rect, color: Color32) {
     let c = rect.center();
-    let s = rect.width().min(rect.height()) * 0.36;
+    let s = rect.width().min(rect.height());
+    let r_out = s * 0.42;
+    let r_body = s * 0.31;
+    let r_hole = s * 0.14;
     let stroke = Stroke::new(1.3_f32, color);
-    for (dy, knob_x) in [(-s * 0.55, c.x - s * 0.25), (0.0, c.x + s * 0.32), (s * 0.55, c.x - s * 0.1)] {
-        let y = c.y + dy;
-        p.line_segment([pos2(c.x - s, y), pos2(c.x + s, y)], stroke);
-        p.circle_filled(pos2(knob_x, y), 2.1, color);
+
+    const TEETH: usize = 8;
+    let step = std::f32::consts::TAU / TEETH as f32;
+    let half_tip = step * 0.16;
+    let half_root = step * 0.25;
+    let mut pts = Vec::with_capacity(TEETH * 4);
+    for i in 0..TEETH {
+        let a = i as f32 * step - std::f32::consts::FRAC_PI_2;
+        for (ang, r) in [
+            (a - half_root, r_body),
+            (a - half_tip, r_out),
+            (a + half_tip, r_out),
+            (a + half_root, r_body),
+        ] {
+            pts.push(pos2(c.x + r * ang.cos(), c.y + r * ang.sin()));
+        }
     }
+    p.add(eframe::egui::Shape::closed_line(pts, stroke));
+    p.circle_stroke(c, r_hole, stroke);
 }
 
 pub fn icon_size() -> Vec2 {

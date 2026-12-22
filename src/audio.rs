@@ -28,6 +28,8 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
 pub struct AudioSpectrum {
     pub bars: [f32; NUM_SPECTRUM_BARS],
     pub peaks: [f32; NUM_SPECTRUM_BARS],
+    pub wave: [f32; NUM_SPECTRUM_BARS],
+    pub energy: f32,
     pub active_audio: bool,
 }
 
@@ -36,6 +38,8 @@ impl Default for AudioSpectrum {
         Self {
             bars: [0.0; NUM_SPECTRUM_BARS],
             peaks: [0.0; NUM_SPECTRUM_BARS],
+            wave: [0.0; NUM_SPECTRUM_BARS],
+            energy: 0.0,
             active_audio: false,
         }
     }
@@ -261,10 +265,41 @@ pub fn compute_fft_bars(samples: &[f32; FFT_SIZE], sample_rate: u32) -> [f32; NU
                 peak_mag = mag;
             }
         }
-        let val = ((1.0 + peak_mag * 12.0).ln() / 3.2).clamp(0.0, 1.0);
+        // Gentle high-frequency tilt so cymbals/vocals balance naturally with bass.
+        let tilt = 1.0 + 0.55 * (b as f32 / (NUM_SPECTRUM_BARS - 1) as f32);
+        let val = ((1.0 + peak_mag * 13.5 * tilt).ln() / 3.15).clamp(0.0, 1.0);
         out[b] = if val < 0.015 { 0.0 } else { val };
     }
     out
+}
+
+/// Computes a downsampled mono waveform in `-1.0..=1.0` and overall RMS energy in `0.0..=1.0`.
+pub fn compute_waveform_and_energy(samples: &[f32; FFT_SIZE]) -> ([f32; NUM_SPECTRUM_BARS], f32) {
+    let chunk = FFT_SIZE / NUM_SPECTRUM_BARS;
+    let mut wave = [0.0f32; NUM_SPECTRUM_BARS];
+    let mut sum_sq = 0.0f32;
+    for &s in samples {
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / FFT_SIZE as f32).sqrt();
+    let energy = ((1.0 + rms * 9.0).ln() / 2.3).clamp(0.0, 1.0);
+
+    for b in 0..NUM_SPECTRUM_BARS {
+        let start = b * chunk;
+        let end = if b + 1 == NUM_SPECTRUM_BARS {
+            FFT_SIZE
+        } else {
+            start + chunk
+        };
+        let mut best = 0.0f32;
+        for &s in &samples[start..end] {
+            if s.abs() > best.abs() {
+                best = s;
+            }
+        }
+        wave[b] = (best * 1.8).clamp(-1.0, 1.0);
+    }
+    (wave, if energy < 0.012 { 0.0 } else { energy })
 }
 
 impl AudioController {
@@ -286,6 +321,9 @@ impl AudioController {
             let mut write_pos = 0usize;
             let mut bars = [0.0f32; NUM_SPECTRUM_BARS];
             let mut peaks = [0.0f32; NUM_SPECTRUM_BARS];
+            let mut wave = [0.0f32; NUM_SPECTRUM_BARS];
+            let mut energy = 0.0f32;
+            let mut agc_env = 0.55f32;
             let mut prev_non_zero = false;
             let mut retry_cooldown = 0u32;
 
@@ -296,6 +334,9 @@ impl AudioController {
                         ring = [0.0; FFT_SIZE];
                         bars = [0.0; NUM_SPECTRUM_BARS];
                         peaks = [0.0; NUM_SPECTRUM_BARS];
+                        wave = [0.0; NUM_SPECTRUM_BARS];
+                        energy = 0.0;
+                        agc_env = 0.55;
                         if prev_non_zero {
                             prev_non_zero = false;
                             if let Ok(mut g) = spec_w.lock() {
@@ -355,14 +396,40 @@ impl AudioController {
                     ordered[i] = ring[(write_pos + i) % FFT_SIZE];
                 }
                 let raw = compute_fft_bars(&ordered, sr);
+                let (raw_wave, raw_energy) = compute_waveform_and_energy(&ordered);
 
-                let mut any_bar = false;
-                for i in 0..NUM_SPECTRUM_BARS {
-                    let target = raw[i];
-                    bars[i] = if target > bars[i] {
-                        bars[i] + (target - bars[i]) * 0.55
+                let frame_max = raw.iter().copied().fold(0.0f32, f32::max);
+                if frame_max > 0.06 {
+                    // Slow adaptive gain keeps quiet YouTube/Spotify tracks expressive without pumping silence.
+                    if frame_max > agc_env {
+                        agc_env = agc_env * 0.85 + frame_max * 0.15;
                     } else {
-                        bars[i] * 0.80
+                        agc_env = (agc_env * 0.992 + frame_max * 0.008).max(0.32);
+                    }
+                } else {
+                    agc_env = agc_env * 0.98 + 0.55 * 0.02;
+                }
+                let gain = (0.88 / agc_env.max(0.32)).clamp(1.0, 2.35);
+
+                // Weighted bass energy makes Orb pulse cleanly on kicks.
+                let bass = (raw[0] * 0.4 + raw[1] * 0.3 + raw[2] * 0.2 + raw[3] * 0.1) * gain;
+                let target_energy = (raw_energy * gain * 0.55 + bass * 0.45).clamp(0.0, 1.0);
+                energy = if target_energy > energy {
+                    energy + (target_energy - energy) * 0.58
+                } else {
+                    energy * 0.84
+                };
+                if energy < 0.005 {
+                    energy = 0.0;
+                }
+
+                let mut any_bar = energy > 0.005;
+                for i in 0..NUM_SPECTRUM_BARS {
+                    let target = (raw[i] * gain).clamp(0.0, 1.0);
+                    bars[i] = if target > bars[i] {
+                        bars[i] + (target - bars[i]) * 0.62
+                    } else {
+                        bars[i] * 0.84
                     };
                     if bars[i] < 0.004 {
                         bars[i] = 0.0;
@@ -370,10 +437,15 @@ impl AudioController {
                     if bars[i] > peaks[i] {
                         peaks[i] = bars[i];
                     } else {
-                        peaks[i] *= 0.96;
+                        peaks[i] *= 0.965;
                         if peaks[i] < 0.004 {
                             peaks[i] = 0.0;
                         }
+                    }
+                    let wt = (raw_wave[i] * gain).clamp(-1.0, 1.0);
+                    wave[i] = wave[i] * 0.42 + wt * 0.58;
+                    if wave[i].abs() < 0.006 {
+                        wave[i] = 0.0;
                     }
                     if bars[i] > 0.004 || peaks[i] > 0.004 {
                         any_bar = true;
@@ -387,6 +459,8 @@ impl AudioController {
                         *g = AudioSpectrum {
                             bars,
                             peaks,
+                            wave,
+                            energy,
                             active_audio: any_bar,
                         };
                     }
@@ -398,7 +472,7 @@ impl AudioController {
                     );
                 }
 
-                thread::sleep(Duration::from_millis(33));
+                thread::sleep(Duration::from_millis(22));
             }
 
             drop(session);
@@ -479,5 +553,23 @@ mod tests {
             peak_low < peak_high,
             "440 Hz peak ({peak_low}) should be below 4000 Hz peak ({peak_high})"
         );
+    }
+
+    #[test]
+    fn waveform_and_energy_respond_to_signal() {
+        let silence = [0.0f32; FFT_SIZE];
+        let (sw, se) = compute_waveform_and_energy(&silence);
+        assert_eq!(se, 0.0);
+        assert!(sw.iter().all(|&v| v == 0.0));
+
+        let mut sine = [0.0f32; FFT_SIZE];
+        for i in 0..FFT_SIZE {
+            let t = i as f32 / 48_000.0;
+            sine[i] = (std::f32::consts::TAU * 220.0 * t).sin() * 0.4;
+        }
+        let (w, e) = compute_waveform_and_energy(&sine);
+        assert!(e > 0.3);
+        assert!(w.iter().any(|&v| v > 0.2));
+        assert!(w.iter().any(|&v| v < -0.2));
     }
 }

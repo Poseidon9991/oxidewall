@@ -15,13 +15,14 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode,
+    IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::Storage::FileSystem::{SearchPathW, FILE_FLAGS_AND_ATTRIBUTES};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
@@ -563,51 +564,88 @@ pub fn decode_photo_wic(path: &Path, max_w: u32, max_h: u32) -> Result<DecodedPh
         let frame = decoder
             .GetFrame(0)
             .map_err(|e| format!("failed to get image frame: {e}"))?;
-        let mut src_w = 0u32;
-        let mut src_h = 0u32;
-        frame
-            .GetSize(&mut src_w, &mut src_h)
-            .map_err(|e| format!("failed to get photo size: {e}"))?;
-        if src_w == 0 || src_h == 0 {
-            return Err("photo has zero dimensions".to_string());
-        }
-        let scale = ((max_w as f32 / src_w as f32).min(max_h as f32 / src_h as f32)).min(1.0);
-        let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
-        let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
-
-        let scaler = factory
-            .CreateBitmapScaler()
-            .map_err(|e| format!("WIC scaler failed: {e}"))?;
-        scaler
-            .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
-            .map_err(|e| format!("WIC scale init failed: {e}"))?;
-
-        let converter = factory
-            .CreateFormatConverter()
-            .map_err(|e| format!("WIC converter failed: {e}"))?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeMedianCut,
-            )
-            .map_err(|e| format!("WIC convert failed: {e}"))?;
-
-        let stride = dst_w * 4;
-        let mut buf = vec![0u8; (stride * dst_h) as usize];
-        converter
-            .CopyPixels(std::ptr::null(), stride, &mut buf)
-            .map_err(|e| format!("WIC copy failed: {e}"))?;
-
-        Ok(DecodedPhoto {
-            w: dst_w as i32,
-            h: dst_h as i32,
-            data: buf,
-        })
+        frame_to_pbgra(&factory, &frame, max_w, max_h)
     }
+}
+
+/// Decode an encoded image (PNG, JPEG, WebP, BMP) held in memory, such as SMTC cover art.
+pub fn decode_image_bytes_wic(bytes: &[u8], max_w: u32, max_h: u32) -> Result<DecodedPhoto, String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PHOTO_BYTES {
+        return Err("image bytes empty or too large".to_string());
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC init failed: {e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC stream failed: {e}"))?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("WIC stream init failed: {e}"))?;
+        let istream: IStream = stream
+            .cast()
+            .map_err(|e| format!("WIC stream cast failed: {e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .map_err(|e| format!("failed to decode image bytes: {e}"))?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("failed to get image frame: {e}"))?;
+        frame_to_pbgra(&factory, &frame, max_w, max_h)
+    }
+}
+
+unsafe fn frame_to_pbgra(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+    max_w: u32,
+    max_h: u32,
+) -> Result<DecodedPhoto, String> {
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    frame
+        .GetSize(&mut src_w, &mut src_h)
+        .map_err(|e| format!("failed to get photo size: {e}"))?;
+    if src_w == 0 || src_h == 0 {
+        return Err("photo has zero dimensions".to_string());
+    }
+    let scale = ((max_w as f32 / src_w as f32).min(max_h as f32 / src_h as f32)).min(1.0);
+    let dst_w = ((src_w as f32 * scale).round() as u32).max(1);
+    let dst_h = ((src_h as f32 * scale).round() as u32).max(1);
+
+    let scaler = factory
+        .CreateBitmapScaler()
+        .map_err(|e| format!("WIC scaler failed: {e}"))?;
+    scaler
+        .Initialize(frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+        .map_err(|e| format!("WIC scale init failed: {e}"))?;
+
+    let converter = factory
+        .CreateFormatConverter()
+        .map_err(|e| format!("WIC converter failed: {e}"))?;
+    converter
+        .Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .map_err(|e| format!("WIC convert failed: {e}"))?;
+
+    let stride = dst_w * 4;
+    let mut buf = vec![0u8; (stride * dst_h) as usize];
+    converter
+        .CopyPixels(std::ptr::null(), stride, &mut buf)
+        .map_err(|e| format!("WIC copy failed: {e}"))?;
+
+    Ok(DecodedPhoto {
+        w: dst_w as i32,
+        h: dst_h as i32,
+        data: buf,
+    })
 }
 
 pub fn launch_shortcut(path: &Path) {

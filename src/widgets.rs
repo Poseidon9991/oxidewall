@@ -42,8 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::audio::{AudioSpectrum, NUM_SPECTRUM_BARS};
 use crate::config::{
-    Config, DockShortcut, TodoItem, VisualizerMode, WidgetFont, WidgetStyle, WidgetsConfig,
-    MAX_NOTE_CHARS, MAX_TODO_ITEMS,
+    Config, DockShortcut, TodoItem, VisualizerColors, VisualizerMode, WidgetFont, WidgetStyle,
+    WidgetsConfig, MAX_NOTE_CHARS, MAX_TODO_ITEMS,
 };
 use crate::media::{progress_fraction, MediaCommand, MediaSnapshot};
 use crate::telemetry::{
@@ -772,10 +772,13 @@ fn base_size_for_drives(
     drive_count: usize,
 ) -> (i32, i32) {
     match kind {
-        WidgetKind::Visualizer => match vis_mode {
-            VisualizerMode::Bars => (320, 106),
-            VisualizerMode::Ring => (192, 192),
-        },
+        WidgetKind::Visualizer => {
+            if vis_mode.is_round() {
+                (196, 196)
+            } else {
+                (336, 112)
+            }
+        }
         WidgetKind::SysMon => {
             let n = drive_count.min(MAX_DISPLAY_DRIVES) as i32;
             match style {
@@ -839,20 +842,20 @@ fn base_size(kind: WidgetKind, style: WidgetStyle) -> (i32, i32) {
         },
         WidgetKind::SysMon => base_size_for_drives(kind, style, VisualizerMode::Bars, 2),
         WidgetKind::Media => match style {
-            WidgetStyle::Mond => (328, 116),
-            WidgetStyle::Robik => (332, 120),
-            WidgetStyle::Minimal => (316, 96),
-            WidgetStyle::Cyber => (348, 118),
-            WidgetStyle::Retro => (320, 122),
-            WidgetStyle::Neon => (328, 118),
-            WidgetStyle::Obsidian => (304, 108),
-            WidgetStyle::Sakura => (336, 120),
-            WidgetStyle::Manga => (338, 124),
-            WidgetStyle::Mecha => (340, 120),
-            WidgetStyle::Ghibli => (332, 120),
-            WidgetStyle::Vapor => (338, 122),
+            WidgetStyle::Mond => (368, 116),
+            WidgetStyle::Robik => (348, 120),
+            WidgetStyle::Minimal => (356, 98),
+            WidgetStyle::Cyber => (382, 118),
+            WidgetStyle::Retro => (352, 122),
+            WidgetStyle::Neon => (372, 118),
+            WidgetStyle::Obsidian => (348, 108),
+            WidgetStyle::Sakura => (378, 120),
+            WidgetStyle::Manga => (380, 124),
+            WidgetStyle::Mecha => (380, 120),
+            WidgetStyle::Ghibli => (374, 120),
+            WidgetStyle::Vapor => (380, 122),
         },
-        WidgetKind::Visualizer => (320, 106),
+        WidgetKind::Visualizer => (336, 112),
         WidgetKind::Desk => (300, 264),
         WidgetKind::Note => (276, 196),
         WidgetKind::Todo => (284, 240),
@@ -1662,6 +1665,118 @@ impl RgbaCanvas {
                 self.data[di] = (sb + self.data[di] as f32 * inv).clamp(0.0, 255.0) as u8;
                 self.data[di + 1] = (sg + self.data[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
                 self.data[di + 2] = (sr + self.data[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 3] = ((sa + da * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    /// Center-crops and bilinearly resizes a premultiplied-BGRA image to cover the target rect.
+    fn blit_pbgra_cover(
+        &mut self,
+        photo: &DecodedPhoto,
+        dst_l: i32,
+        dst_t: i32,
+        dst_r: i32,
+        dst_b: i32,
+        round_r: f32,
+    ) {
+        if photo.w <= 0 || photo.h <= 0 || photo.data.len() < (photo.w * photo.h * 4) as usize {
+            return;
+        }
+        let dw = (dst_r - dst_l).max(1);
+        let dh = (dst_b - dst_t).max(1);
+        let src_aspect = photo.w as f32 / photo.h as f32;
+        let dst_aspect = dw as f32 / dh as f32;
+        let (crop_w, crop_h) = if src_aspect > dst_aspect {
+            (photo.h as f32 * dst_aspect, photo.h as f32)
+        } else {
+            (photo.w as f32, photo.w as f32 / dst_aspect)
+        };
+        let crop_x0 = (photo.w as f32 - crop_w) * 0.5;
+        let crop_y0 = (photo.h as f32 - crop_h) * 0.5;
+
+        let cx = (dst_l + dst_r) as f32 * 0.5;
+        let cy = (dst_t + dst_b) as f32 * 0.5;
+        let hx = dw as f32 * 0.5;
+        let hy = dh as f32 * 0.5;
+        let max_sx = (photo.w - 1) as f32;
+        let max_sy = (photo.h - 1) as f32;
+
+        let y0 = dst_t.max(0);
+        let y1 = dst_b.min(self.h);
+        let x0 = dst_l.max(0);
+        let x1 = dst_r.min(self.w);
+
+        for dy in y0..y1 {
+            let v = (dy - dst_t) as f32 + 0.5;
+            let sy_f = (crop_y0 + (v / dh as f32) * crop_h - 0.5).clamp(0.0, max_sy);
+            let sy0 = sy_f.floor() as i32;
+            let sy1 = (sy0 + 1).min(photo.h - 1);
+            let fy = sy_f - sy0 as f32;
+
+            for dx in x0..x1 {
+                let mask = if round_r > 0.5 {
+                    let sd = sd_rounded_box(
+                        dx as f32 + 0.5,
+                        dy as f32 + 0.5,
+                        cx,
+                        cy,
+                        hx,
+                        hy,
+                        round_r,
+                    );
+                    (0.7 - sd).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if mask <= 0.004 {
+                    continue;
+                }
+                let u = (dx - dst_l) as f32 + 0.5;
+                let sx_f = (crop_x0 + (u / dw as f32) * crop_w - 0.5).clamp(0.0, max_sx);
+                let sx0 = sx_f.floor() as i32;
+                let sx1 = (sx0 + 1).min(photo.w - 1);
+                let fx = sx_f - sx0 as f32;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let i00 = ((sy0 * photo.w + sx0) * 4) as usize;
+                let i10 = ((sy0 * photo.w + sx1) * 4) as usize;
+                let i01 = ((sy1 * photo.w + sx0) * 4) as usize;
+                let i11 = ((sy1 * photo.w + sx1) * 4) as usize;
+
+                let sb = photo.data[i00] as f32 * w00
+                    + photo.data[i10] as f32 * w10
+                    + photo.data[i01] as f32 * w01
+                    + photo.data[i11] as f32 * w11;
+                let sg = photo.data[i00 + 1] as f32 * w00
+                    + photo.data[i10 + 1] as f32 * w10
+                    + photo.data[i01 + 1] as f32 * w01
+                    + photo.data[i11 + 1] as f32 * w11;
+                let sr = photo.data[i00 + 2] as f32 * w00
+                    + photo.data[i10 + 2] as f32 * w10
+                    + photo.data[i01 + 2] as f32 * w01
+                    + photo.data[i11 + 2] as f32 * w11;
+                let sa_raw = photo.data[i00 + 3] as f32 * w00
+                    + photo.data[i10 + 3] as f32 * w10
+                    + photo.data[i01 + 3] as f32 * w01
+                    + photo.data[i11 + 3] as f32 * w11;
+
+                let sa = (sa_raw / 255.0) * mask;
+                if sa <= 0.004 {
+                    continue;
+                }
+                let di = ((dy * self.w + dx) * 4) as usize;
+                let inv = 1.0 - sa;
+                let da = self.data[di + 3] as f32 / 255.0;
+                self.data[di] = (sb * mask + self.data[di] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 1] =
+                    (sg * mask + self.data[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
+                self.data[di + 2] =
+                    (sr * mask + self.data[di + 2] as f32 * inv).clamp(0.0, 255.0) as u8;
                 self.data[di + 3] = ((sa + da * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
@@ -3983,6 +4098,11 @@ impl WidgetShared {
         let h = cv.h;
         let pad = sc(16, scale);
         let snap = self.media.clone();
+        let thumb_photo = if self.cfg.media_show_thumbnail {
+            snap.thumb.as_ref().map(|t| t.photo.clone())
+        } else {
+            None
+        };
         self.media_hits.clear();
         self.paint_layered_backdrop(cv, &pal, scale);
 
@@ -4033,11 +4153,21 @@ impl WidgetShared {
             };
 
             if pal.mond {
+                let (content_l, content_r) = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(68, scale);
+                    let art_l = sc(16, scale);
+                    let art_t = (h - sc(10, scale) - art_sz) / 2;
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, sc(8, scale) as f32);
+                    cv.stroke_rounded_rect(art_l, art_t, art_l + art_sz, art_t + art_sz, sc(8, scale) as f32, 1.0, pal.border, pal.accent, 115);
+                    (art_l + art_sz + sc(12, scale), w - pad)
+                } else {
+                    (pad, w - pad)
+                };
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
                     tag,
-                    mk_rect(pad, sc(6, scale), w - pad, sc(22, scale)),
+                    mk_rect(content_l, sc(6, scale), content_r, sc(22, scale)),
                     pal.text_sec,
                     235,
                     DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -4048,7 +4178,7 @@ impl WidgetShared {
                     sdc,
                     f.title,
                     title,
-                    mk_rect(pad, sc(22, scale), w - pad, sc(44, scale)),
+                    mk_rect(content_l, sc(22, scale), content_r, sc(44, scale)),
                     pal.text,
                     255,
                     DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4059,7 +4189,7 @@ impl WidgetShared {
                     sdc,
                     f.small,
                     sub,
-                    mk_rect(pad, sc(43, scale), w - pad, sc(61, scale)),
+                    mk_rect(content_l, sc(43, scale), content_r, sc(61, scale)),
                     pal.text_sec,
                     230,
                     DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4068,7 +4198,7 @@ impl WidgetShared {
                 );
                 // Translucent pill ensures alpha > 0 so clicks land reliably on frameless skin.
                 let pill_w = sc(120, scale);
-                let pill_l = (w - pill_w) / 2;
+                let pill_l = (content_l + content_r - pill_w) / 2;
                 let pill_t = sc(65, scale);
                 let pill_b = sc(95, scale);
                 cv.fill_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(15, scale) as f32, Rgb::new(14, 18, 26), 115);
@@ -4090,10 +4220,10 @@ impl WidgetShared {
                     }
                 }
                 let bar_y = h - sc(11, scale);
-                cv.fill_rect(sc(28, scale), bar_y, w - sc(28, scale), bar_y + 2, pal.track, 95);
-                let pw = ((w - sc(56, scale)) as f32 * prog) as i32;
+                cv.fill_rect(sc(24, scale), bar_y, w - sc(24, scale), bar_y + 2, pal.track, 95);
+                let pw = ((w - sc(48, scale)) as f32 * prog) as i32;
                 if pw > 1 {
-                    cv.fill_rect(sc(28, scale), bar_y, sc(28, scale) + pw, bar_y + 2, pal.accent, 255);
+                    cv.fill_rect(sc(24, scale), bar_y, sc(24, scale) + pw, bar_y + 2, pal.accent, 255);
                 }
                 return;
             }
@@ -4110,7 +4240,15 @@ impl WidgetShared {
                     230,
                 );
                 let ctrl_w = sc(84, scale);
-                let txt_l = sc(24, scale);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(58, scale);
+                    let art_l = sc(22, scale);
+                    let art_t = sc(16, scale);
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, sc(6, scale) as f32);
+                    art_l + art_sz + sc(12, scale)
+                } else {
+                    sc(24, scale)
+                };
                 let txt_r = w - pad - ctrl_w;
                 cv.draw_alpha_text(
                     sdc,
@@ -4164,26 +4302,38 @@ impl WidgetShared {
                     }
                 }
                 let by = h - sc(13, scale);
-                cv.fill_rect(txt_l, by, w - pad, by + 1, pal.track, 90);
-                let pw = ((w - pad - txt_l) as f32 * prog) as i32;
+                let bar_l = sc(24, scale);
+                cv.fill_rect(bar_l, by, w - pad, by + 1, pal.track, 90);
+                let pw = ((w - pad - bar_l) as f32 * prog) as i32;
                 if pw > 1 {
-                    cv.fill_rect(txt_l, by, txt_l + pw, by + 2, pal.accent, 245);
-                    cv.draw_aa_circle_fill((txt_l + pw) as f32, by as f32 + 0.8, 2.2, pal.accent, 255);
+                    cv.fill_rect(bar_l, by, bar_l + pw, by + 2, pal.accent, 245);
+                    cv.draw_aa_circle_fill((bar_l + pw) as f32, by as f32 + 0.8, 2.2, pal.accent, 255);
                 }
                 return;
             }
 
             if pal.robik {
-                // Robik deck: vinyl/disc emblem on left + info, sunset bar & pill transport dock on right
+                // Robik deck: vinyl/disc emblem (or circular album art) on left + info & pill dock on right
                 let disc_cx = sc(52, scale) as f32;
                 let disc_cy = h as f32 * 0.5 + sc(2, scale) as f32;
                 let disc_r = sc(34, scale) as f32;
-                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r, Rgb::new(18, 12, 18), 240);
-                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r, 1.8, pal.accent3, 210);
-                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.72, 1.0, pal.track, 190);
-                cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.48, 1.0, pal.accent2, 110);
-                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.24, pal.accent, 255);
-                cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.08, pal.bg, 255);
+                if let Some(ref photo) = thumb_photo {
+                    let dl = (disc_cx - disc_r).round() as i32;
+                    let dt = (disc_cy - disc_r).round() as i32;
+                    let dr = (disc_cx + disc_r).round() as i32;
+                    let db = (disc_cy + disc_r).round() as i32;
+                    cv.blit_pbgra_cover(photo, dl, dt, dr, db, disc_r);
+                    cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r, 1.8, pal.accent3, 225);
+                    cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.24, 1.2, pal.accent, 220);
+                    cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.10, pal.bg, 255);
+                } else {
+                    cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r, Rgb::new(18, 12, 18), 240);
+                    cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r, 1.8, pal.accent3, 210);
+                    cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.72, 1.0, pal.track, 190);
+                    cv.draw_aa_circle_stroke(disc_cx, disc_cy, disc_r * 0.48, 1.0, pal.accent2, 110);
+                    cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.24, pal.accent, 255);
+                    cv.draw_aa_circle_fill(disc_cx, disc_cy, disc_r * 0.08, pal.bg, 255);
+                }
 
                 let rx = sc(98, scale);
                 cv.draw_alpha_text(
@@ -4264,12 +4414,21 @@ impl WidgetShared {
             }
 
             if pal.neon {
-                // Neon media deck: text left + circular progress-ring Play/Pause button flanked by Prev/Next
+                // Neon media deck: optional cover left + text + circular progress-ring Play/Pause button
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(66, scale);
+                    let art_t = (h - art_sz) / 2;
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, sc(8, scale) as f32);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, sc(8, scale) as f32, 1.2, pal.accent, pal.accent2, 180);
+                    pad + art_sz + sc(12, scale)
+                } else {
+                    pad
+                };
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
                     if self.cfg.edit_mode { "MEDIA · DRAG" } else if snap.has_session { &snap.source_app } else { "NOW PLAYING" },
-                    mk_rect(pad, sc(12, scale), w - sc(136, scale), sc(28, scale)),
+                    mk_rect(txt_l, sc(12, scale), w - sc(136, scale), sc(28, scale)),
                     pal.accent3,
                     245,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -4281,7 +4440,7 @@ impl WidgetShared {
                     sdc,
                     f.title,
                     title,
-                    mk_rect(pad, sc(34, scale), txt_r, sc(58, scale)),
+                    mk_rect(txt_l, sc(34, scale), txt_r, sc(58, scale)),
                     pal.text,
                     255,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4292,7 +4451,7 @@ impl WidgetShared {
                     sdc,
                     f.small,
                     sub,
-                    mk_rect(pad, sc(58, scale), txt_r, sc(78, scale)),
+                    mk_rect(txt_l, sc(58, scale), txt_r, sc(78, scale)),
                     pal.text_sec,
                     235,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4303,7 +4462,7 @@ impl WidgetShared {
                     sdc,
                     f.badge,
                     &time_txt,
-                    mk_rect(pad, sc(84, scale), txt_r, h - sc(14, scale)),
+                    mk_rect(txt_l, sc(84, scale), txt_r, h - sc(14, scale)),
                     pal.accent2,
                     230,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -4341,11 +4500,21 @@ impl WidgetShared {
                 } else {
                     "CITY POP // AUDIO"
                 };
-                cv.draw_alpha_text(sdc, f.badge, top_lbl, mk_rect(pad, sc(12, scale), w - sc(134, scale), sc(26, scale)), if pal.vapor { pal.accent2 } else { pal.accent }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(66, scale);
+                    let art_t = (h - art_sz) / 2;
+                    let art_r = if pal.vapor { sc(4, scale) as f32 } else { sc(9, scale) as f32 };
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, art_r);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, art_r, 1.2, pal.border, pal.accent, 175);
+                    pad + art_sz + sc(12, scale)
+                } else {
+                    pad
+                };
+                cv.draw_alpha_text(sdc, f.badge, top_lbl, mk_rect(txt_l, sc(12, scale), w - sc(134, scale), sc(26, scale)), if pal.vapor { pal.accent2 } else { pal.accent }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
                 let txt_r = w - sc(138, scale);
-                cv.draw_alpha_text(sdc, f.title, title, mk_rect(pad, sc(32, scale), txt_r, sc(56, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
-                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(pad, sc(56, scale), txt_r, sc(76, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
-                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(pad, sc(82, scale), txt_r, h - sc(14, scale)), pal.accent3, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(32, scale), txt_r, sc(56, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(56, scale), txt_r, sc(76, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(txt_l, sc(82, scale), txt_r, h - sc(14, scale)), pal.accent3, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
 
                 let play_cx = w - sc(68, scale);
                 let play_cy = h / 2;
@@ -4374,9 +4543,19 @@ impl WidgetShared {
                 cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(pw - sc(108, scale), sc(10, scale), pw - sc(14, scale), sc(28, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
 
                 let ctrl_w = sc(104, scale);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(52, scale);
+                    let art_l = sc(16, scale);
+                    let art_t = sc(35, scale);
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, 0.0);
+                    cv.stroke_rounded_rect(art_l, art_t, art_l + art_sz, art_t + art_sz, 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    art_l + art_sz + sc(10, scale)
+                } else {
+                    sc(16, scale)
+                };
                 let txt_r = pw - sc(16, scale) - ctrl_w - sc(8, scale);
-                cv.draw_alpha_text(sdc, f.title, title, mk_rect(sc(16, scale), sc(36, scale), txt_r, sc(60, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
-                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(sc(16, scale), sc(60, scale), txt_r, sc(80, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(36, scale), txt_r, sc(60, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(60, scale), txt_r, sc(80, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
 
                 let cx0 = pw - sc(14, scale) - ctrl_w;
                 let bt = sc(42, scale);
@@ -4408,9 +4587,18 @@ impl WidgetShared {
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "AUDIO" }, mk_rect(pad, sc(10, scale), pad + sc(62, scale), sc(24, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(w - sc(110, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 let ctrl_w = sc(102, scale);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(52, scale);
+                    let art_t = sc(32, scale);
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, 0.0);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, 0.0, 1.2, pal.border, pal.accent2, 220);
+                    pad + art_sz + sc(10, scale)
+                } else {
+                    pad
+                };
                 let txt_r = w - pad - ctrl_w - sc(8, scale);
-                cv.draw_alpha_text(sdc, f.title, title, mk_rect(pad, sc(36, scale), txt_r, sc(58, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
-                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(pad, sc(58, scale), txt_r, sc(78, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(36, scale), txt_r, sc(58, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(58, scale), txt_r, sc(78, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
                 let cx0 = w - pad - ctrl_w;
                 let bt = sc(40, scale);
                 let bb = sc(74, scale);
@@ -4459,17 +4647,27 @@ impl WidgetShared {
                 let well_b = sc(74, scale);
                 cv.fill_rounded_rect(scr_l, well_t, scr_r, well_b, 4.0, Rgb::new(10, 7, 4), 225);
                 cv.stroke_rounded_rect(scr_l, well_t, scr_r, well_b, 4.0, 1.0, pal.border, pal.border, 160);
-                // Twin mini cassette reels
-                for rx in [scr_l + sc(22, scale), scr_l + sc(50, scale)] {
-                    let ry = (well_t + well_b) / 2;
-                    cv.draw_aa_circle_stroke(rx as f32, ry as f32, sc(9, scale) as f32, 1.5, pal.accent, 230);
-                    cv.draw_aa_circle_fill(rx as f32, ry as f32, sc(3, scale) as f32, pal.accent2, 235);
-                }
+                // Cover art inside recessed well (or twin mini cassette reels when hidden/absent)
+                let well_txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = (well_b - well_t - sc(8, scale)).max(24);
+                    let art_l = scr_l + sc(6, scale);
+                    let art_t = well_t + sc(4, scale);
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, 2.0);
+                    cv.stroke_rounded_rect(art_l, art_t, art_l + art_sz, art_t + art_sz, 2.0, 1.0, pal.accent, pal.border, 185);
+                    art_l + art_sz + sc(10, scale)
+                } else {
+                    for rx in [scr_l + sc(22, scale), scr_l + sc(50, scale)] {
+                        let ry = (well_t + well_b) / 2;
+                        cv.draw_aa_circle_stroke(rx as f32, ry as f32, sc(9, scale) as f32, 1.5, pal.accent, 230);
+                        cv.draw_aa_circle_fill(rx as f32, ry as f32, sc(3, scale) as f32, pal.accent2, 235);
+                    }
+                    scr_l + sc(70, scale)
+                };
                 cv.draw_alpha_text(
                     sdc,
                     f.title,
                     &format!(">{title}"),
-                    mk_rect(scr_l + sc(70, scale), well_t + sc(4, scale), scr_r - sc(8, scale), well_t + sc(26, scale)),
+                    mk_rect(well_txt_l, well_t + sc(4, scale), scr_r - sc(8, scale), well_t + sc(26, scale)),
                     pal.text,
                     255,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4480,7 +4678,7 @@ impl WidgetShared {
                     sdc,
                     f.small,
                     sub,
-                    mk_rect(scr_l + sc(70, scale), well_t + sc(26, scale), scr_r - sc(8, scale), well_b - sc(4, scale)),
+                    mk_rect(well_txt_l, well_t + sc(26, scale), scr_r - sc(8, scale), well_b - sc(4, scale)),
                     pal.text_sec,
                     230,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4554,11 +4752,21 @@ impl WidgetShared {
                 let well_r = w - pad - ctrl_w - sc(8, scale);
                 cv.fill_rounded_rect(pad, sc(35, scale), well_r, sc(84, scale), 2.0, Rgb::new(4, 9, 16), 215);
                 cv.stroke_rounded_rect(pad, sc(35, scale), well_r, sc(84, scale), 2.0, 1.0, pal.border, pal.accent, 110);
+                let well_txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(41, scale);
+                    let art_l = pad + sc(4, scale);
+                    let art_t = sc(39, scale);
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, 0.0);
+                    cv.stroke_rounded_rect(art_l, art_t, art_l + art_sz, art_t + art_sz, 0.0, 1.0, pal.accent, pal.accent2, 200);
+                    art_l + art_sz + sc(9, scale)
+                } else {
+                    pad + sc(8, scale)
+                };
                 cv.draw_alpha_text(
                     sdc,
                     f.title,
                     title,
-                    mk_rect(pad + sc(8, scale), sc(40, scale), well_r - sc(8, scale), sc(61, scale)),
+                    mk_rect(well_txt_l, sc(40, scale), well_r - sc(8, scale), sc(61, scale)),
                     pal.text,
                     255,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4569,7 +4777,7 @@ impl WidgetShared {
                     sdc,
                     f.small,
                     sub,
-                    mk_rect(pad + sc(8, scale), sc(61, scale), well_r - sc(8, scale), sc(79, scale)),
+                    mk_rect(well_txt_l, sc(61, scale), well_r - sc(8, scale), sc(79, scale)),
                     pal.text_sec,
                     235,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4627,14 +4835,23 @@ impl WidgetShared {
                 pal.frameless,
             );
 
-            // Track title & artist on left; transport buttons on right
+            // Optional album art on left; track title & artist in middle; transport buttons on right
+            let txt_l = if let Some(ref photo) = thumb_photo {
+                let art_sz = sc(56, scale);
+                let art_t = sc(28, scale);
+                cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, sc(7, scale) as f32);
+                cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, sc(7, scale) as f32, 1.0, pal.border, pal.accent, 130);
+                pad + art_sz + sc(12, scale)
+            } else {
+                pad
+            };
             let ctrl_w = sc(96, scale);
             let txt_r = w - pad - ctrl_w - sc(8, scale);
             cv.draw_alpha_text(
                 sdc,
                 f.title,
                 title,
-                mk_rect(pad, sc(32, scale), txt_r, sc(56, scale)),
+                mk_rect(txt_l, sc(32, scale), txt_r, sc(56, scale)),
                 pal.text,
                 255,
                 DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4645,7 +4862,7 @@ impl WidgetShared {
                 sdc,
                 f.small,
                 sub,
-                mk_rect(pad, sc(56, scale), txt_r, sc(76, scale)),
+                mk_rect(txt_l, sc(56, scale), txt_r, sc(76, scale)),
                 pal.text_sec,
                 235,
                 DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -4737,6 +4954,7 @@ impl WidgetShared {
         let scale = self.eff_scale_for(WidgetKind::Visualizer);
         let spec = self.spectrum;
         let mode = self.cfg.visualizer_mode;
+        let colors = self.cfg.visualizer_colors;
         self.paint_layered_backdrop(cv, &pal, scale);
 
         let _ = self.ensure_fonts(WidgetKind::Visualizer);
@@ -4748,6 +4966,7 @@ impl WidgetShared {
             &pal,
             style,
             mode,
+            colors,
             &spec,
             scale,
             self.cfg.edit_mode,
@@ -7082,6 +7301,10 @@ impl WidgetManager {
         self.shared.cfg.media.enabled
     }
 
+    pub fn media_wants_thumbnail(&self) -> bool {
+        self.shared.cfg.media_show_thumbnail
+    }
+
     pub fn visualizer_enabled(&self) -> bool {
         self.shared.cfg.visualizer.enabled
     }
@@ -7354,11 +7577,67 @@ impl Drop for WidgetManager {
     }
 }
 
+fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> Rgb {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    Rgb::new(
+        ((r + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+        ((g + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+        ((b + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+    )
+}
+
+fn vis_color(pal: &Palette, colors: VisualizerColors, t: f32, level: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let lv = level.clamp(0.0, 1.0);
+    match colors {
+        VisualizerColors::Skin => {
+            if pal.robik || pal.sakura {
+                pal.accent3.mix(pal.accent2, t).mix(pal.accent, lv * 0.25)
+            } else {
+                pal.accent.mix(pal.accent2, t)
+            }
+        }
+        VisualizerColors::Rainbow => hsv_to_rgb(t * 300.0 + lv * 18.0, 0.86, 0.90 + 0.10 * lv),
+        VisualizerColors::Sunset => {
+            let violet = Rgb::new(138, 62, 224);
+            let coral = Rgb::new(255, 92, 108);
+            let gold = Rgb::new(255, 206, 92);
+            if t < 0.5 {
+                violet.mix(coral, t * 2.0)
+            } else {
+                coral.mix(gold, (t - 0.5) * 2.0)
+            }
+        }
+        VisualizerColors::Aurora => {
+            let emerald = Rgb::new(34, 226, 152);
+            let cyan = Rgb::new(56, 200, 255);
+            let indigo = Rgb::new(148, 112, 255);
+            if t < 0.5 {
+                emerald.mix(cyan, t * 2.0)
+            } else {
+                cyan.mix(indigo, (t - 0.5) * 2.0)
+            }
+        }
+    }
+}
+
 fn paint_visualizer_contents(
     cv: &mut RgbaCanvas,
     pal: &Palette,
     style: WidgetStyle,
     mode: VisualizerMode,
+    colors: VisualizerColors,
     spec: &AudioSpectrum,
     scale: f32,
     edit_mode: bool,
@@ -7366,53 +7645,56 @@ fn paint_visualizer_contents(
 ) {
     let w = cv.w;
     let h = cv.h;
+    let show_header = !pal.frameless || edit_mode;
+    let draw_header = |cv: &mut RgbaCanvas, side_pad: i32| {
+        if show_header {
+            if let Some((sdc, badge_font)) = header_font {
+                let tag = if edit_mode {
+                    "VISUALIZER · DRAG"
+                } else {
+                    match style {
+                        WidgetStyle::Cyber => "AUDIO // SPECTRUM",
+                        WidgetStyle::Retro => "[ SPEC.24 ]",
+                        WidgetStyle::Robik => "AUDIO PULSE",
+                        WidgetStyle::Neon => "SPECTRUM",
+                        WidgetStyle::Sakura => "波形  //  SPECTRUM",
+                        WidgetStyle::Manga => "SOUND!!",
+                        WidgetStyle::Mecha => "EQ // SIGNAL",
+                        WidgetStyle::Ghibli => "RESONANCE",
+                        WidgetStyle::Vapor => "WAVEFORM",
+                        _ => "AUDIO",
+                    }
+                };
+                unsafe {
+                    cv.draw_alpha_text(
+                        sdc,
+                        badge_font,
+                        tag,
+                        mk_rect(side_pad, sc(6, scale), w - side_pad, sc(22, scale)),
+                        if edit_mode || pal.chamfer || pal.neon || pal.robik {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        },
+                        240,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        if pal.mond { sc(2, scale) } else { 0 },
+                        pal.frameless,
+                    );
+                }
+            }
+        }
+    };
+
     match mode {
         VisualizerMode::Bars => {
-            let show_header = !pal.frameless || edit_mode;
             let top_pad = if show_header { sc(26, scale) } else { sc(10, scale) };
             let bot_pad = sc(12, scale);
             let side_pad = sc(14, scale);
             let avail_w = (w - side_pad * 2).max(24);
             let avail_h = (h - top_pad - bot_pad).max(16);
             let base_y = top_pad + avail_h;
-
-            if show_header {
-                if let Some((sdc, badge_font)) = header_font {
-                    let tag = if edit_mode {
-                        "VISUALIZER · DRAG"
-                    } else {
-                        match style {
-                            WidgetStyle::Cyber => "AUDIO // SPECTRUM",
-                            WidgetStyle::Retro => "[ SPEC.24 ]",
-                            WidgetStyle::Robik => "AUDIO PULSE",
-                            WidgetStyle::Neon => "SPECTRUM",
-                            WidgetStyle::Sakura => "波形  //  SPECTRUM",
-                            WidgetStyle::Manga => "SOUND!!",
-                            WidgetStyle::Mecha => "EQ // SIGNAL",
-                            WidgetStyle::Ghibli => "RESONANCE",
-                            WidgetStyle::Vapor => "WAVEFORM",
-                            _ => "AUDIO",
-                        }
-                    };
-                    unsafe {
-                        cv.draw_alpha_text(
-                            sdc,
-                            badge_font,
-                            tag,
-                            mk_rect(side_pad, sc(6, scale), w - side_pad, sc(22, scale)),
-                            if edit_mode || pal.chamfer || pal.neon || pal.robik {
-                                pal.accent
-                            } else {
-                                pal.text_muted
-                            },
-                            240,
-                            DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                            if pal.mond { sc(2, scale) } else { 0 },
-                            pal.frameless,
-                        );
-                    }
-                }
-            }
+            draw_header(cv, side_pad);
 
             let gap = sc(3, scale).max(2);
             let bar_w = ((avail_w - gap * (NUM_SPECTRUM_BARS as i32 - 1)) / NUM_SPECTRUM_BARS as i32)
@@ -7420,85 +7702,222 @@ fn paint_visualizer_contents(
             let used_w = bar_w * NUM_SPECTRUM_BARS as i32 + gap * (NUM_SPECTRUM_BARS as i32 - 1);
             let start_x = (w - used_w) / 2;
 
-            if (pal.mond && pal.frameless) || pal.vapor {
-                // Editorial mirrored waveform (Mond frameless & Vaporwave horizon mirror)
-                let mid_y = top_pad + avail_h / 2;
-                let line_col = if pal.vapor { pal.accent2 } else { pal.accent };
-                cv.fill_rect(start_x, mid_y, start_x + used_w, mid_y + 1, line_col, if spec.active_audio { 150 } else { 95 });
-                for i in 0..NUM_SPECTRUM_BARS {
-                    let bx = start_x + i as i32 * (bar_w + gap);
-                    let bh = ((avail_h as f32 * 0.48) * spec.bars[i].clamp(0.0, 1.0)) as i32;
-                    let half_bh = bh.max(sc(2, scale));
-                    let c = pal.accent.mix(pal.accent2, i as f32 / (NUM_SPECTRUM_BARS - 1) as f32);
-                    cv.fill_rounded_rect(
-                        bx,
-                        mid_y - half_bh,
-                        bx + bar_w,
-                        mid_y + half_bh,
-                        1.5,
-                        c,
-                        if spec.active_audio { 242 } else { 150 },
-                    );
-                }
-            } else {
-                let active_alpha = if spec.active_audio { 248u8 } else { 150u8 };
-                for i in 0..NUM_SPECTRUM_BARS {
-                    let bx = start_x + i as i32 * (bar_w + gap);
-                    let frac = spec.bars[i].clamp(0.0, 1.0);
-                    let peak_frac = spec.peaks[i].clamp(0.0, 1.0);
-                    let bh = (avail_h as f32 * frac).round() as i32;
-                    let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
-                    let top_col = if pal.robik || pal.sakura {
-                        pal.accent3.mix(pal.accent2, t_x)
-                    } else if pal.ghibli {
-                        pal.accent.mix(pal.accent2, t_x)
-                    } else {
-                        pal.accent.mix(pal.accent2, t_x)
-                    };
+            let active_alpha = if spec.active_audio { 248u8 } else { 150u8 };
+            for i in 0..NUM_SPECTRUM_BARS {
+                let bx = start_x + i as i32 * (bar_w + gap);
+                let frac = spec.bars[i].clamp(0.0, 1.0);
+                let peak_frac = spec.peaks[i].clamp(0.0, 1.0);
+                let bh = (avail_h as f32 * frac).round() as i32;
+                let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
+                let top_col = vis_color(pal, colors, t_x, frac);
+                let bot_col = if colors == VisualizerColors::Skin {
+                    pal.accent
+                } else {
+                    vis_color(pal, colors, (t_x * 0.92).max(0.0), 0.1)
+                };
 
-                    if pal.manga {
-                        // Crisp black ink-outlined crimson/black comic bars
-                        let bar_h = bh.max(sc(4, scale));
-                        let fill_c = if i % 3 == 0 { pal.accent } else { Rgb::new(22, 22, 26) };
-                        cv.fill_rect(bx, base_y - bar_h, bx + bar_w, base_y, fill_c, active_alpha);
-                        cv.stroke_rounded_rect(bx, base_y - bar_h, bx + bar_w, base_y, 0.0, 1.1, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
-                    } else if pal.segmented {
-                        let seg_h = sc(4, scale).max(3);
-                        let seg_gap = sc(2, scale).max(1);
-                        let max_segs = (avail_h / (seg_h + seg_gap)).max(1);
-                        let lit = (frac * max_segs as f32).round() as i32;
-                        for sg in 0..max_segs {
-                            let sy1 = base_y - sg * (seg_h + seg_gap);
-                            let sy0 = sy1 - seg_h;
-                            if sg < lit {
-                                let sc_col = pal.accent.mix(pal.accent2, sg as f32 / max_segs as f32);
-                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, sc_col, active_alpha);
+                if pal.manga && colors == VisualizerColors::Skin {
+                    let bar_h = bh.max(sc(4, scale));
+                    let fill_c = if i % 3 == 0 { pal.accent } else { Rgb::new(22, 22, 26) };
+                    cv.fill_rect(bx, base_y - bar_h, bx + bar_w, base_y, fill_c, active_alpha);
+                    cv.stroke_rounded_rect(bx, base_y - bar_h, bx + bar_w, base_y, 0.0, 1.1, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                } else if pal.segmented {
+                    let seg_h = sc(4, scale).max(3);
+                    let seg_gap = sc(2, scale).max(1);
+                    let max_segs = (avail_h / (seg_h + seg_gap)).max(1);
+                    let lit = (frac * max_segs as f32).round() as i32;
+                    for sg in 0..max_segs {
+                        let sy1 = base_y - sg * (seg_h + seg_gap);
+                        let sy0 = sy1 - seg_h;
+                        if sg < lit {
+                            let sg_t = sg as f32 / max_segs as f32;
+                            let sc_col = if colors == VisualizerColors::Skin {
+                                pal.accent.mix(pal.accent2, sg_t)
                             } else {
-                                cv.fill_rect(bx, sy0, bx + bar_w, sy1, pal.track, 65);
-                            }
-                        }
-                    } else {
-                        // Subtle resting baseline pill
-                        cv.fill_rounded_rect(bx, base_y - 2, bx + bar_w, base_y, 1.0, pal.track, 130);
-                        if bh > 2 {
-                            cv.fill_rounded_rect_grad(
-                                bx,
-                                base_y - bh,
-                                bx + bar_w,
-                                base_y,
-                                (bar_w as f32 * 0.35).min(3.5),
-                                top_col,
-                                pal.accent,
-                                active_alpha,
-                                false,
-                            );
+                                vis_color(pal, colors, t_x, sg_t)
+                            };
+                            cv.fill_rect(bx, sy0, bx + bar_w, sy1, sc_col, active_alpha);
+                        } else {
+                            cv.fill_rect(bx, sy0, bx + bar_w, sy1, pal.track, 65);
                         }
                     }
+                } else {
+                    cv.fill_rounded_rect(bx, base_y - 2, bx + bar_w, base_y, 1.0, pal.track, 130);
+                    if bh > 2 {
+                        cv.fill_rounded_rect_grad(
+                            bx,
+                            base_y - bh,
+                            bx + bar_w,
+                            base_y,
+                            (bar_w as f32 * 0.38).min(4.0),
+                            top_col,
+                            bot_col,
+                            active_alpha,
+                            false,
+                        );
+                    }
+                }
 
-                    // Peak hold dot
-                    if peak_frac > 0.04 {
-                        let py = base_y - (avail_h as f32 * peak_frac).round() as i32;
-                        cv.fill_rect(bx, (py - 2).max(top_pad), bx + bar_w, py.max(top_pad + 2), pal.text, 230);
+                if peak_frac > 0.04 {
+                    let py = base_y - (avail_h as f32 * peak_frac).round() as i32;
+                    cv.fill_rect(bx, (py - 2).max(top_pad), bx + bar_w, py.max(top_pad + 2), pal.text, 232);
+                }
+            }
+        }
+        VisualizerMode::Mirror => {
+            let top_pad = if show_header { sc(26, scale) } else { sc(10, scale) };
+            let bot_pad = sc(12, scale);
+            let side_pad = sc(14, scale);
+            let avail_w = (w - side_pad * 2).max(24);
+            let avail_h = (h - top_pad - bot_pad).max(16);
+            let mid_y = top_pad + avail_h / 2;
+            draw_header(cv, side_pad);
+
+            let gap = sc(3, scale).max(2);
+            let bar_w = ((avail_w - gap * (NUM_SPECTRUM_BARS as i32 - 1)) / NUM_SPECTRUM_BARS as i32)
+                .max(3);
+            let used_w = bar_w * NUM_SPECTRUM_BARS as i32 + gap * (NUM_SPECTRUM_BARS as i32 - 1);
+            let start_x = (w - used_w) / 2;
+            let active_alpha = if spec.active_audio { 244u8 } else { 145u8 };
+
+            cv.fill_rect(start_x, mid_y, start_x + used_w, mid_y + 1, vis_color(pal, colors, 0.5, 0.5), if spec.active_audio { 155 } else { 90 });
+            for i in 0..NUM_SPECTRUM_BARS {
+                let bx = start_x + i as i32 * (bar_w + gap);
+                let frac = spec.bars[i].clamp(0.0, 1.0);
+                let peak = spec.peaks[i].clamp(0.0, 1.0);
+                let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
+                let half_bh = ((avail_h as f32 * 0.48) * frac).round() as i32;
+                let half_draw = half_bh.max(sc(2, scale));
+                let col_hi = vis_color(pal, colors, t_x, frac);
+                let col_lo = col_hi.mix(pal.text, 0.16);
+                let rad = (bar_w as f32 * 0.4).min(3.5);
+                cv.fill_rounded_rect_grad(
+                    bx,
+                    mid_y - half_draw,
+                    bx + bar_w,
+                    mid_y,
+                    rad,
+                    col_hi,
+                    col_lo,
+                    active_alpha,
+                    false,
+                );
+                cv.fill_rounded_rect_grad(
+                    bx,
+                    mid_y,
+                    bx + bar_w,
+                    mid_y + half_draw,
+                    rad,
+                    col_lo,
+                    col_hi,
+                    (active_alpha as f32 * 0.82) as u8,
+                    false,
+                );
+                if peak > 0.08 {
+                    let ph = ((avail_h as f32 * 0.48) * peak).round() as i32;
+                    let pt = (mid_y - ph).max(top_pad);
+                    let pb = (mid_y + ph).min(top_pad + avail_h);
+                    cv.fill_rect(bx, pt, bx + bar_w, pt + 2, pal.text, 210);
+                    cv.fill_rect(bx, pb - 2, bx + bar_w, pb, pal.text, 155);
+                }
+            }
+        }
+        VisualizerMode::Wave => {
+            let top_pad = if show_header { sc(26, scale) } else { sc(10, scale) };
+            let bot_pad = sc(12, scale);
+            let side_pad = sc(14, scale);
+            let avail_w = (w - side_pad * 2).max(24) as f32;
+            let avail_h = (h - top_pad - bot_pad).max(16) as f32;
+            let mid_y = top_pad as f32 + avail_h * 0.5;
+            let amp = avail_h * 0.44;
+            draw_header(cv, side_pad);
+
+            let line_a = if spec.active_audio { 248u8 } else { 150u8 };
+            cv.fill_rect(side_pad, mid_y.round() as i32, w - side_pad, mid_y.round() as i32 + 1, pal.track, 95);
+
+            let mut pts = [(0.0f32, 0.0f32); NUM_SPECTRUM_BARS];
+            for i in 0..NUM_SPECTRUM_BARS {
+                let t = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                // Blend actual oscilloscope waveform with spectrum envelope so steady chords still look alive.
+                let env_y = sign * spec.bars[i].clamp(0.0, 1.0) * 0.55;
+                let wave_y = spec.wave[i].clamp(-1.0, 1.0) * 0.85;
+                let y_off = (wave_y * 0.62 + env_y * 0.62).clamp(-1.0, 1.0) * amp;
+                pts[i] = (side_pad as f32 + t * avail_w, mid_y + y_off);
+            }
+
+            // Soft filled ribbon under upper spectrum + smooth connected glow wave
+            let ribbon_steps = (w - side_pad * 2).max(24);
+            for sx in 0..ribbon_steps {
+                let t = sx as f32 / (ribbon_steps - 1) as f32;
+                let pos = t * (NUM_SPECTRUM_BARS - 1) as f32;
+                let i0 = (pos.floor() as usize).min(NUM_SPECTRUM_BARS - 1);
+                let i1 = (i0 + 1).min(NUM_SPECTRUM_BARS - 1);
+                let frac = pos - i0 as f32;
+                let y = pts[i0].1 * (1.0 - frac) + pts[i1].1 * frac;
+                let px = side_pad + sx;
+                let y_top = y.min(mid_y).round() as i32;
+                let y_bot = y.max(mid_y).round() as i32;
+                if y_bot > y_top {
+                    let c = vis_color(pal, colors, t, ((y - mid_y).abs() / amp).clamp(0.0, 1.0));
+                    cv.fill_rect(px, y_top, px + 1, y_bot, c, if spec.active_audio { 72 } else { 32 });
+                }
+            }
+
+            for i in 0..NUM_SPECTRUM_BARS - 1 {
+                let t = (i as f32 + 0.5) / (NUM_SPECTRUM_BARS - 1) as f32;
+                let c = vis_color(pal, colors, t, spec.bars[i].max(spec.bars[i + 1]));
+                cv.draw_aa_capsule(pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, (3.2 * scale).max(2.4), c, if spec.active_audio { 72 } else { 30 });
+                cv.draw_aa_capsule(pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, (1.7 * scale).max(1.4), c, line_a);
+            }
+            for i in 0..NUM_SPECTRUM_BARS {
+                if spec.peaks[i] > 0.25 {
+                    cv.draw_aa_circle_fill(pts[i].0, pts[i].1, (2.2 * scale).max(1.8), pal.text, 210);
+                }
+            }
+        }
+        VisualizerMode::Dots => {
+            let top_pad = if show_header { sc(26, scale) } else { sc(10, scale) };
+            let bot_pad = sc(12, scale);
+            let side_pad = sc(14, scale);
+            let avail_w = (w - side_pad * 2).max(24);
+            let avail_h = (h - top_pad - bot_pad).max(16);
+            draw_header(cv, side_pad);
+
+            let cols = NUM_SPECTRUM_BARS as i32;
+            let gap_x = sc(3, scale).max(2);
+            let col_w = ((avail_w - gap_x * (cols - 1)) / cols).max(4);
+            let used_w = col_w * cols + gap_x * (cols - 1);
+            let start_x = (w - used_w) / 2;
+
+            let dot_sz = col_w.min(sc(7, scale).max(4));
+            let gap_y = sc(3, scale).max(2);
+            let rows = ((avail_h + gap_y) / (dot_sz + gap_y)).clamp(4, 10);
+            let used_h = rows * dot_sz + (rows - 1) * gap_y;
+            let base_y = top_pad + (avail_h + used_h) / 2;
+            let active_alpha = if spec.active_audio { 250u8 } else { 155u8 };
+
+            for i in 0..NUM_SPECTRUM_BARS {
+                let cx = start_x + i as i32 * (col_w + gap_x) + col_w / 2;
+                let frac = spec.bars[i].clamp(0.0, 1.0);
+                let peak = spec.peaks[i].clamp(0.0, 1.0);
+                let lit = (frac * rows as f32).round() as i32;
+                let peak_row = if peak > 0.05 {
+                    ((peak * rows as f32).ceil() as i32 - 1).clamp(0, rows - 1)
+                } else {
+                    -1
+                };
+                let t_x = i as f32 / (NUM_SPECTRUM_BARS - 1) as f32;
+                let r = (dot_sz as f32 * 0.45).max(1.8);
+                for row in 0..rows {
+                    let cy = base_y - row * (dot_sz + gap_y) - dot_sz / 2;
+                    if row < lit {
+                        let c = vis_color(pal, colors, t_x, row as f32 / (rows - 1).max(1) as f32);
+                        cv.draw_aa_circle_fill(cx as f32, cy as f32, r, c, active_alpha);
+                    } else if row == peak_row {
+                        cv.draw_aa_circle_fill(cx as f32, cy as f32, r * 0.85, pal.text, 230);
+                    } else {
+                        cv.draw_aa_circle_fill(cx as f32, cy as f32, r * 0.72, pal.track, 72);
                     }
                 }
             }
@@ -7507,10 +7926,11 @@ fn paint_visualizer_contents(
             let cx = w as f32 * 0.5;
             let cy = h as f32 * 0.5;
             let min_dim = w.min(h) as f32;
-            let r_in = min_dim * 0.25;
+            let r_in = min_dim * 0.24 + spec.energy * min_dim * 0.025;
             let r_max = min_dim * 0.21;
             let ring_d = (r_in * 2.0).round() as i32;
-            let thick = (2.2 * scale).max(2.0);
+            let thick = (2.4 * scale).max(2.0);
+            let ring_col = vis_color(pal, colors, 0.25, spec.energy);
             cv.draw_aa_ring(
                 w / 2,
                 h / 2,
@@ -7519,10 +7939,10 @@ fn paint_visualizer_contents(
                 1.0,
                 pal.track,
                 if pal.frameless { 120 } else { 210 },
-                pal.accent.mix(pal.track, 0.55),
+                ring_col.mix(pal.track, 0.42),
                 pal.segmented,
             );
-            let ray_r = (2.2 * scale).max(1.8);
+            let ray_r = (2.4 * scale).max(1.9);
             for i in 0..NUM_SPECTRUM_BARS {
                 let ang = (i as f32 / NUM_SPECTRUM_BARS as f32) * std::f32::consts::TAU
                     - std::f32::consts::FRAC_PI_2;
@@ -7534,9 +7954,7 @@ fn paint_visualizer_contents(
                 let y0 = cy + sa * (r_in + 3.0);
                 let x1 = cx + ca * (r_in + 3.0 + len);
                 let y1 = cy + sa * (r_in + 3.0 + len);
-                let col = pal
-                    .accent
-                    .mix(pal.accent2, i as f32 / NUM_SPECTRUM_BARS as f32);
+                let col = vis_color(pal, colors, i as f32 / NUM_SPECTRUM_BARS as f32, val);
                 cv.draw_aa_capsule(x0, y0, x1, y1, ray_r, col, if val > 0.02 { 250 } else { 115 });
 
                 let peak = spec.peaks[i].clamp(0.0, 1.0);
@@ -7564,6 +7982,61 @@ fn paint_visualizer_contents(
                 }
             }
         }
+        VisualizerMode::Orb => {
+            let cx = w as f32 * 0.5;
+            let cy = h as f32 * 0.5;
+            let min_dim = w.min(h) as f32;
+            let energy = spec.energy.clamp(0.0, 1.0);
+            let core_r = min_dim * (0.14 + energy * 0.06);
+            let halo1_col = vis_color(pal, colors, 0.15, energy);
+            let halo2_col = vis_color(pal, colors, 0.72, energy);
+
+            // Outer breathing aura layers
+            cv.draw_aa_circle_fill(cx, cy, core_r * 2.15, halo2_col, (26.0 + energy * 40.0) as u8);
+            cv.draw_aa_circle_fill(cx, cy, core_r * 1.55, halo1_col, (48.0 + energy * 55.0) as u8);
+            cv.draw_aa_circle_stroke(cx, cy, core_r * 1.65, 1.2 * scale, halo2_col, (80.0 + energy * 95.0) as u8);
+
+            // Radial frequency petals radiating symmetrically around the orb
+            let petals = NUM_SPECTRUM_BARS;
+            for i in 0..petals {
+                let ang = (i as f32 / petals as f32) * std::f32::consts::TAU
+                    - std::f32::consts::FRAC_PI_2;
+                let ca = ang.cos();
+                let sa = ang.sin();
+                let val = spec.bars[i].clamp(0.0, 1.0);
+                let col = vis_color(pal, colors, i as f32 / petals as f32, val);
+                let r0 = core_r * 1.06;
+                let r1 = r0 + (min_dim * 0.24) * val + sc(2, scale) as f32;
+                cv.draw_aa_capsule(cx + ca * r0, cy + sa * r0, cx + ca * r1, cy + sa * r1, (2.8 * scale).max(2.0), col, if val > 0.03 { 235 } else { 95 });
+                let peak = spec.peaks[i].clamp(0.0, 1.0);
+                if peak > 0.09 {
+                    let rp = r0 + (min_dim * 0.24) * peak + sc(5, scale) as f32;
+                    cv.draw_aa_circle_fill(cx + ca * rp, cy + sa * rp, (1.6 * scale).max(1.2), pal.text, 225);
+                }
+            }
+
+            // Luminous inner nucleus
+            cv.draw_aa_circle_fill(cx, cy, core_r, halo1_col.mix(pal.text, 0.22), 240);
+            cv.draw_aa_circle_fill(cx, cy, core_r * 0.62, pal.text, (165.0 + energy * 75.0).min(245.0) as u8);
+
+            if edit_mode {
+                if let Some((sdc, badge_font)) = header_font {
+                    unsafe {
+                        cv.draw_alpha_text(
+                            sdc,
+                            badge_font,
+                            "DRAG",
+                            mk_rect(0, h / 2 - sc(8, scale), w, h / 2 + sc(8, scale)),
+                            Rgb::new(232, 106, 31),
+                            255,
+                            DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                            0,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7572,24 +8045,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visualizer_canvas_renders_bars_and_ring() {
+    fn visualizer_canvas_renders_all_modes_and_colors() {
         let mut spec = AudioSpectrum::default();
         for i in 0..NUM_SPECTRUM_BARS {
             spec.bars[i] = ((i as f32 * 0.45).sin().abs() * 0.85).max(0.12);
             spec.peaks[i] = (spec.bars[i] + 0.1).min(1.0);
+            spec.wave[i] = (i as f32 * 0.55).sin() * 0.8;
         }
+        spec.energy = 0.65;
         spec.active_audio = true;
 
-        for mode in [VisualizerMode::Bars, VisualizerMode::Ring] {
-            let (bw, bh) = base_size_for(WidgetKind::Visualizer, WidgetStyle::Cyber, mode);
-            let mut cv = RgbaCanvas::new(bw, bh);
-            let pal = palette_for(WidgetStyle::Cyber, None);
-            paint_visualizer_contents(&mut cv, &pal, WidgetStyle::Cyber, mode, &spec, 1.0, false, None);
-            let non_zero = cv.data.chunks_exact(4).filter(|p| p[3] > 20).count();
-            assert!(
-                non_zero > 200,
-                "expected non-empty pixels for {mode:?}, got {non_zero}"
-            );
+        for &mode in VisualizerMode::ALL {
+            for &colors in VisualizerColors::ALL {
+                let (bw, bh) = base_size_for(WidgetKind::Visualizer, WidgetStyle::Cyber, mode);
+                let mut cv = RgbaCanvas::new(bw, bh);
+                let pal = palette_for(WidgetStyle::Cyber, None);
+                paint_visualizer_contents(
+                    &mut cv,
+                    &pal,
+                    WidgetStyle::Cyber,
+                    mode,
+                    colors,
+                    &spec,
+                    1.0,
+                    false,
+                    None,
+                );
+                let non_zero = cv.data.chunks_exact(4).filter(|p| p[3] > 20).count();
+                assert!(
+                    non_zero > 200,
+                    "expected non-empty pixels for {mode:?}/{colors:?}, got {non_zero}"
+                );
+            }
         }
     }
 

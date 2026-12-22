@@ -658,7 +658,13 @@ impl DaemonState {
             .as_ref()
             .map_or(false, |w| w.media_enabled())
             && !all_paused;
+        let want_thumb = want_active
+            && self
+                .widgets
+                .as_ref()
+                .map_or(false, |w| w.media_wants_thumbnail());
         if let Some(ref m) = self.media {
+            m.set_want_thumbnail(want_thumb);
             m.set_active(want_active);
         }
     }

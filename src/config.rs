@@ -98,6 +98,63 @@ pub enum VisualizerMode {
     #[default]
     Bars,
     Ring,
+    Wave,
+    Mirror,
+    Dots,
+    Orb,
+}
+
+impl VisualizerMode {
+    pub const ALL: &'static [VisualizerMode] = &[
+        VisualizerMode::Bars,
+        VisualizerMode::Mirror,
+        VisualizerMode::Wave,
+        VisualizerMode::Dots,
+        VisualizerMode::Ring,
+        VisualizerMode::Orb,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VisualizerMode::Bars => "Bars",
+            VisualizerMode::Ring => "Ring",
+            VisualizerMode::Wave => "Wave",
+            VisualizerMode::Mirror => "Mirror",
+            VisualizerMode::Dots => "Dots",
+            VisualizerMode::Orb => "Orb",
+        }
+    }
+
+    pub fn is_round(self) -> bool {
+        matches!(self, VisualizerMode::Ring | VisualizerMode::Orb)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum VisualizerColors {
+    #[default]
+    Skin,
+    Rainbow,
+    Sunset,
+    Aurora,
+}
+
+impl VisualizerColors {
+    pub const ALL: &'static [VisualizerColors] = &[
+        VisualizerColors::Skin,
+        VisualizerColors::Rainbow,
+        VisualizerColors::Sunset,
+        VisualizerColors::Aurora,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VisualizerColors::Skin => "Skin",
+            VisualizerColors::Rainbow => "Rainbow",
+            VisualizerColors::Sunset => "Sunset",
+            VisualizerColors::Aurora => "Aurora",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,8 +225,10 @@ pub struct WidgetsConfig {
     pub clock: WidgetPlacement,
     pub sysmon: WidgetPlacement,
     pub media: WidgetPlacement,
+    pub media_show_thumbnail: bool,
     pub visualizer: WidgetPlacement,
     pub visualizer_mode: VisualizerMode,
+    pub visualizer_colors: VisualizerColors,
     pub desk: WidgetPlacement,
     pub note: WidgetPlacement,
     pub todo: WidgetPlacement,
@@ -383,6 +442,7 @@ impl Default for WidgetsConfig {
                 y: 40,
                 ..Default::default()
             },
+            media_show_thumbnail: true,
             visualizer: WidgetPlacement {
                 enabled: false,
                 x: 320,
@@ -390,6 +450,7 @@ impl Default for WidgetsConfig {
                 ..Default::default()
             },
             visualizer_mode: VisualizerMode::Bars,
+            visualizer_colors: VisualizerColors::Skin,
             desk: WidgetPlacement {
                 enabled: false,
                 x: 40,
@@ -1066,6 +1127,23 @@ scale_override = 250
         assert_eq!(w.note_text, "Keep this note");
         assert_eq!(w.todos.len(), 1);
         assert_eq!(w.todos[0].text, "Keep this task");
+    }
+
+    #[test]
+    fn media_thumbnail_and_visualizer_style_defaults_roundtrip() {
+        let w = WidgetsConfig::default();
+        assert!(w.media_show_thumbnail);
+        assert_eq!(w.visualizer_colors, VisualizerColors::Skin);
+        let mut cfg = Config::default();
+        cfg.widgets.media_show_thumbnail = false;
+        cfg.widgets.visualizer_mode = VisualizerMode::Wave;
+        cfg.widgets.visualizer_colors = VisualizerColors::Aurora;
+        let raw = toml::to_string(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&raw).expect("parse");
+        assert!(!back.widgets.media_show_thumbnail);
+        assert_eq!(back.widgets.visualizer_mode, VisualizerMode::Wave);
+        assert_eq!(back.widgets.visualizer_colors, VisualizerColors::Aurora);
+        assert!(VisualizerMode::ALL.len() == 6 && VisualizerMode::Orb.is_round());
     }
 
     #[test]

@@ -11,7 +11,8 @@ use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, TextureHan
 use crate::config::{
     builtin_presets, is_supported_wallpaper, is_web_wallpaper, validate_local_wallpaper_path,
     AppRule, AppRuleAction, Config, DockShortcut, MonitorLayout, ScheduleMode, TimeSlot, TodoItem,
-    VisualizerMode, WidgetFont, WidgetPlacement, WidgetPreset, WidgetStyle, MAX_DOCK_ITEMS,
+    VisualizerColors, VisualizerMode, WidgetFont, WidgetPlacement, WidgetPreset, WidgetStyle,
+    MAX_DOCK_ITEMS,
     MAX_NOTE_CHARS, MAX_TODO_ITEMS, MAX_WIDGET_PRESETS, SUPPORTED_EXTENSIONS,
 };
 use crate::ipc::{self, IpcCommand, IpcResponse, MonitorStatus};
@@ -1588,6 +1589,22 @@ impl OxideWallApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
+                        let thumb_on = self.config.widgets.media_show_thumbnail;
+                        if toggle_switch(ui, &mut self.config.widgets.media_show_thumbnail)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new(if thumb_on {
+                                "Show cover art"
+                            } else {
+                                "Cover art hidden"
+                            })
+                            .color(TEXT_SECONDARY)
+                            .small(),
+                        );
+                        ui.add_space(10.0);
                         if widget_style_combo(
                             ui,
                             "media_style",
@@ -1636,14 +1653,27 @@ impl OxideWallApp {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Mode").color(TEXT_MUTED).small());
-                        for (mode, label) in [
-                            (VisualizerMode::Bars, "Bars"),
-                            (VisualizerMode::Ring, "Ring"),
-                        ] {
-                            if chip(ui, self.config.widgets.visualizer_mode == mode, label)
+                        for &mode in VisualizerMode::ALL {
+                            if chip(ui, self.config.widgets.visualizer_mode == mode, mode.label())
                                 .clicked()
                             {
                                 self.config.widgets.visualizer_mode = mode;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Color").color(TEXT_MUTED).small());
+                        for &colors in VisualizerColors::ALL {
+                            if chip(
+                                ui,
+                                self.config.widgets.visualizer_colors == colors,
+                                colors.label(),
+                            )
+                            .clicked()
+                            {
+                                self.config.widgets.visualizer_colors = colors;
                                 changed = true;
                             }
                         }
@@ -2496,7 +2526,7 @@ impl OxideWallApp {
                         p,
                         matches!(st, WidgetStyle::Mond | WidgetStyle::Minimal),
                     );
-                    let is_ring = slot == 3 && vis_mode == VisualizerMode::Ring;
+                    let is_ring = slot == 3 && vis_mode.is_round();
                     boxes.push((slot, egui::Rect::from_min_max(min_p, max_p), accent, is_frameless, is_ring));
                 }
 

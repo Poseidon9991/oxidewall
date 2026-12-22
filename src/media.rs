@@ -1,17 +1,48 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::core::Interface;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Storage::Streams::{DataReader, IInputStream};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use crate::telemetry::{decode_image_bytes_wic, DecodedPhoto};
+
 pub const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 6;
+const MAX_THUMB_STREAM_BYTES: u32 = 8 * 1024 * 1024;
+const MAX_THUMB_FETCH_TRIES: u32 = 6;
+
+/// Cover art decoded to premultiplied BGRA. Equality compares only the content id so
+/// snapshot comparisons never walk pixel data.
+#[derive(Clone)]
+pub struct MediaThumb {
+    pub id: u64,
+    pub photo: DecodedPhoto,
+}
+
+impl PartialEq for MediaThumb {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for MediaThumb {}
+
+impl std::fmt::Debug for MediaThumb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MediaThumb({}x{}, id={})", self.photo.w, self.photo.h, self.id)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaSnapshot {
@@ -22,6 +53,7 @@ pub struct MediaSnapshot {
     pub is_playing: bool,
     pub position_secs: u32,
     pub duration_secs: u32,
+    pub thumb: Option<Arc<MediaThumb>>,
 }
 
 impl MediaSnapshot {
@@ -108,9 +140,45 @@ enum WorkerMsg {
 pub struct MediaController {
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    want_thumb: Arc<AtomicBool>,
     snapshot: Arc<Mutex<MediaSnapshot>>,
     cmd_tx: Option<mpsc::Sender<WorkerMsg>>,
     join: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct ThumbState {
+    key: String,
+    thumb: Option<Arc<MediaThumb>>,
+    tries: u32,
+}
+
+fn fetch_thumbnail(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
+    key: &str,
+) -> Option<MediaThumb> {
+    let reference = props.Thumbnail().ok()?;
+    let stream = reference.OpenReadAsync().ok()?.get().ok()?;
+    let size = u32::try_from(stream.Size().ok()?).ok()?;
+    if size == 0 || size > MAX_THUMB_STREAM_BYTES {
+        return None;
+    }
+    let input: IInputStream = stream.cast().ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    let photo = decode_image_bytes_wic(&buf, 320, 320).ok()?;
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    buf.len().hash(&mut hasher);
+    Some(MediaThumb {
+        id: hasher.finish(),
+        photo,
+    })
 }
 
 struct TimelineTracker {
@@ -206,9 +274,13 @@ fn pick_session(
 fn read_snapshot(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     tracker: &mut TimelineTracker,
+    want_thumb: bool,
+    thumb_state: &mut ThumbState,
 ) -> MediaSnapshot {
     let Some(session) = pick_session(manager) else {
         tracker.track_key.clear();
+        thumb_state.key.clear();
+        thumb_state.thumb = None;
         return MediaSnapshot::default();
     };
 
@@ -218,8 +290,12 @@ fn read_snapshot(
         .map(|h| prettify_source_app(&h.to_string()))
         .unwrap_or_else(|| "Media".to_string());
 
-    let (title, artist) = match session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
-        Ok(props) => {
+    let props = session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|op| op.get())
+        .ok();
+    let (title, artist) = match props {
+        Some(ref props) => {
             let t = props
                 .Title()
                 .ok()
@@ -239,7 +315,7 @@ fn read_snapshot(
             }
             (t, a)
         }
-        Err(_) => (String::new(), String::new()),
+        None => (String::new(), String::new()),
     };
 
     let is_playing = session
@@ -263,6 +339,24 @@ fn read_snapshot(
     let key = format!("{source_app}\0{title}\0{artist}");
     let position_secs = tracker.update(&key, reported_pos, reported_dur, is_playing);
 
+    if want_thumb {
+        if thumb_state.key != key {
+            thumb_state.key = key.clone();
+            thumb_state.thumb = None;
+            thumb_state.tries = 0;
+        }
+        if thumb_state.thumb.is_none() && thumb_state.tries < MAX_THUMB_FETCH_TRIES {
+            thumb_state.tries += 1;
+            if let Some(ref p) = props {
+                thumb_state.thumb = fetch_thumbnail(p, &key).map(Arc::new);
+            }
+        }
+    } else {
+        thumb_state.key.clear();
+        thumb_state.thumb = None;
+        thumb_state.tries = 0;
+    }
+
     MediaSnapshot {
         has_session: true,
         title: if title.is_empty() {
@@ -275,6 +369,7 @@ fn read_snapshot(
         is_playing,
         position_secs,
         duration_secs: reported_dur,
+        thumb: thumb_state.thumb.clone(),
     }
 }
 
@@ -308,11 +403,13 @@ impl MediaController {
     pub fn new(control_hwnd: HWND) -> Self {
         let active = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let want_thumb = Arc::new(AtomicBool::new(false));
         let snapshot = Arc::new(Mutex::new(MediaSnapshot::default()));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMsg>();
 
         let active_w = Arc::clone(&active);
         let stop_w = Arc::clone(&stop);
+        let want_thumb_w = Arc::clone(&want_thumb);
         let snap_w = Arc::clone(&snapshot);
         let hwnd_raw = control_hwnd.0 as isize;
 
@@ -320,6 +417,7 @@ impl MediaController {
             let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
             let mut tracker = TimelineTracker::new();
+            let mut thumb_state = ThumbState::default();
             let mut last_snap = MediaSnapshot::default();
             let mut retry_after = Instant::now();
 
@@ -369,7 +467,12 @@ impl MediaController {
                 }
 
                 if let Some(ref mgr) = manager {
-                    let next = read_snapshot(mgr, &mut tracker);
+                    let next = read_snapshot(
+                        mgr,
+                        &mut tracker,
+                        want_thumb_w.load(Ordering::SeqCst),
+                        &mut thumb_state,
+                    );
                     if next != last_snap {
                         last_snap = next.clone();
                         if let Ok(mut guard) = snap_w.lock() {
@@ -394,9 +497,19 @@ impl MediaController {
         Self {
             active,
             stop,
+            want_thumb,
             snapshot,
             cmd_tx: Some(cmd_tx),
             join: Some(join),
+        }
+    }
+
+    pub fn set_want_thumbnail(&self, want: bool) {
+        let prev = self.want_thumb.swap(want, Ordering::SeqCst);
+        if want && !prev {
+            if let Some(ref tx) = self.cmd_tx {
+                let _ = tx.send(WorkerMsg::Wake);
+            }
         }
     }
 
