@@ -34,6 +34,10 @@ pub enum WidgetFont {
     OcrA,
     Palatino,
     CenturyGothic,
+    LeelawadeeUI,
+    KhmerUI,
+    DaunPenh,
+    MoolBoran,
 }
 
 impl WidgetFont {
@@ -52,6 +56,10 @@ impl WidgetFont {
         WidgetFont::OcrA,
         WidgetFont::Palatino,
         WidgetFont::CenturyGothic,
+        WidgetFont::LeelawadeeUI,
+        WidgetFont::KhmerUI,
+        WidgetFont::DaunPenh,
+        WidgetFont::MoolBoran,
     ];
 
     pub fn display_name(self) -> &'static str {
@@ -70,6 +78,10 @@ impl WidgetFont {
             WidgetFont::OcrA => "OCR A",
             WidgetFont::Palatino => "Palatino",
             WidgetFont::CenturyGothic => "Century Gothic",
+            WidgetFont::LeelawadeeUI => "Leelawadee UI (Khmer)",
+            WidgetFont::KhmerUI => "Khmer UI",
+            WidgetFont::DaunPenh => "DaunPenh (Khmer Serif)",
+            WidgetFont::MoolBoran => "MoolBoran (Khmer Display)",
         }
     }
 
@@ -89,6 +101,10 @@ impl WidgetFont {
             WidgetFont::OcrA => "OCR A Extended",
             WidgetFont::Palatino => "Palatino Linotype",
             WidgetFont::CenturyGothic => "Century Gothic",
+            WidgetFont::LeelawadeeUI => "Leelawadee UI",
+            WidgetFont::KhmerUI => "Khmer UI",
+            WidgetFont::DaunPenh => "DaunPenh",
+            WidgetFont::MoolBoran => "MoolBoran",
         }
     }
 }
@@ -209,6 +225,58 @@ pub enum WidgetStyle {
     Mecha,
     Ghibli,
     Vapor,
+    Summer,
+    Minecraft,
+    Y2K,
+    Pop,
+    LoFi,
+    Nordic,
+}
+
+impl WidgetStyle {
+    pub const ALL: &'static [WidgetStyle] = &[
+        WidgetStyle::Obsidian,
+        WidgetStyle::Mond,
+        WidgetStyle::Robik,
+        WidgetStyle::Minimal,
+        WidgetStyle::Cyber,
+        WidgetStyle::Retro,
+        WidgetStyle::Neon,
+        WidgetStyle::Sakura,
+        WidgetStyle::Manga,
+        WidgetStyle::Mecha,
+        WidgetStyle::Ghibli,
+        WidgetStyle::Vapor,
+        WidgetStyle::Summer,
+        WidgetStyle::Minecraft,
+        WidgetStyle::Y2K,
+        WidgetStyle::Pop,
+        WidgetStyle::LoFi,
+        WidgetStyle::Nordic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WidgetStyle::Obsidian => "Obsidian",
+            WidgetStyle::Mond => "Mond",
+            WidgetStyle::Robik => "Robik",
+            WidgetStyle::Minimal => "Minimal",
+            WidgetStyle::Cyber => "Cyber HUD",
+            WidgetStyle::Retro => "Retro CRT",
+            WidgetStyle::Neon => "Neon",
+            WidgetStyle::Sakura => "Sakura",
+            WidgetStyle::Manga => "Manga",
+            WidgetStyle::Mecha => "Mecha",
+            WidgetStyle::Ghibli => "Ghibli",
+            WidgetStyle::Vapor => "Vapor",
+            WidgetStyle::Summer => "Summer",
+            WidgetStyle::Minecraft => "Minecraft",
+            WidgetStyle::Y2K => "Y2K",
+            WidgetStyle::Pop => "Pop Art",
+            WidgetStyle::LoFi => "Lo-Fi",
+            WidgetStyle::Nordic => "Nordic",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +285,8 @@ pub struct WidgetsConfig {
     pub edit_mode: bool,
     pub style: WidgetStyle,
     pub custom_accent: Option<[u8; 3]>,
+    pub global_font: Option<WidgetFont>,
+    pub khmer_numerals: bool,
     pub font_scale: u8,
     pub snap_to_grid: bool,
     pub opacity: u8,
@@ -275,7 +345,7 @@ impl WidgetsConfig {
     }
 
     pub fn effective_font(&self, placement: &WidgetPlacement) -> Option<WidgetFont> {
-        placement.font_override
+        placement.font_override.or(self.global_font)
     }
 
     pub fn apply_preset_preserving_personal(&mut self, preset: &WidgetsConfig) {
@@ -284,6 +354,8 @@ impl WidgetsConfig {
         let dock_items = std::mem::take(&mut self.dock_items);
         let photo_path = self.photo_path.take();
         let photo_caption = std::mem::take(&mut self.photo_caption);
+        let global_font = self.global_font;
+        let khmer_numerals = self.khmer_numerals;
         *self = preset.clone();
         self.edit_mode = false;
         self.note_text = note;
@@ -291,6 +363,8 @@ impl WidgetsConfig {
         self.dock_items = dock_items;
         self.photo_path = photo_path;
         self.photo_caption = photo_caption;
+        self.global_font = global_font;
+        self.khmer_numerals = khmer_numerals;
     }
 }
 
@@ -393,6 +467,50 @@ pub fn builtin_presets() -> Vec<WidgetPreset> {
         ..Default::default()
     };
 
+    let mut summer = WidgetsConfig::default();
+    summer.style = WidgetStyle::Summer;
+    summer.clock = WidgetPlacement {
+        enabled: true,
+        x: 48,
+        y: 48,
+        ..Default::default()
+    };
+    summer.media = WidgetPlacement {
+        enabled: true,
+        x: 384,
+        y: 48,
+        ..Default::default()
+    };
+    summer.visualizer = WidgetPlacement {
+        enabled: true,
+        x: 384,
+        y: 192,
+        ..Default::default()
+    };
+    summer.visualizer_mode = VisualizerMode::Wave;
+    summer.visualizer_colors = VisualizerColors::Sunset;
+
+    let mut mc = WidgetsConfig::default();
+    mc.style = WidgetStyle::Minecraft;
+    mc.clock = WidgetPlacement {
+        enabled: true,
+        x: 48,
+        y: 48,
+        ..Default::default()
+    };
+    mc.sysmon = WidgetPlacement {
+        enabled: true,
+        x: 48,
+        y: 192,
+        ..Default::default()
+    };
+    mc.gpu = WidgetPlacement {
+        enabled: true,
+        x: 384,
+        y: 192,
+        ..Default::default()
+    };
+
     vec![
         WidgetPreset {
             name: "Clean Mond".to_string(),
@@ -410,6 +528,14 @@ pub fn builtin_presets() -> Vec<WidgetPreset> {
             name: "Study Focus".to_string(),
             widgets: focus,
         },
+        WidgetPreset {
+            name: "Summer Coast".to_string(),
+            widgets: summer,
+        },
+        WidgetPreset {
+            name: "Minecraft Desk".to_string(),
+            widgets: mc,
+        },
     ]
 }
 
@@ -419,6 +545,8 @@ impl Default for WidgetsConfig {
             edit_mode: false,
             style: WidgetStyle::Obsidian,
             custom_accent: None,
+            global_font: None,
+            khmer_numerals: false,
             font_scale: 100,
             snap_to_grid: true,
             opacity: 222,
@@ -1271,5 +1399,45 @@ opacity_override = 90
         assert_eq!(loaded.widgets.pomodoro.opacity_override, Some(110));
         assert!(!loaded.widgets.desk.enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn khmer_and_new_skins_config_roundtrip() {
+        assert_eq!(WidgetStyle::ALL.len(), 18);
+        assert!(WidgetFont::ALL.contains(&WidgetFont::LeelawadeeUI));
+        assert!(WidgetFont::ALL.contains(&WidgetFont::MoolBoran));
+
+        let mut cfg = Config::default();
+        cfg.widgets.global_font = Some(WidgetFont::MoolBoran);
+        cfg.widgets.khmer_numerals = true;
+        for &st in &[
+            WidgetStyle::Summer,
+            WidgetStyle::Minecraft,
+            WidgetStyle::Y2K,
+            WidgetStyle::Pop,
+            WidgetStyle::LoFi,
+            WidgetStyle::Nordic,
+        ] {
+            cfg.widgets.style = st;
+            let raw = toml::to_string(&cfg).expect("serialize");
+            let back: Config = toml::from_str(&raw).expect("parse");
+            assert_eq!(back.widgets.style, st);
+            assert_eq!(back.widgets.global_font, Some(WidgetFont::MoolBoran));
+            assert!(back.widgets.khmer_numerals);
+        }
+
+        // Preset application preserves global Khmer font & numeral preferences.
+        let preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Summer Coast")
+            .unwrap();
+        cfg.widgets.apply_preset_preserving_personal(&preset.widgets);
+        assert_eq!(cfg.widgets.style, WidgetStyle::Summer);
+        assert_eq!(cfg.widgets.global_font, Some(WidgetFont::MoolBoran));
+        assert!(cfg.widgets.khmer_numerals);
+        assert_eq!(
+            cfg.widgets.effective_font(&cfg.widgets.clock),
+            Some(WidgetFont::MoolBoran)
+        );
     }
 }

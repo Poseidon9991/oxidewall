@@ -16,7 +16,39 @@
   <sub>Live desktop capture with the Mond clock, Minimal media controls reading playback from Brave, live mirrored FFT audio bars, GPU load and VRAM readout, and CPU, RAM, and drive space.</sub>
 </p>
 
-OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons. It also draws 12 native desktop widgets across 12 skins without shipping `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.21 MB.
+OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons, styles the Windows 11 taskbar, and renders 12 native desktop widgets across 18 skins with Khmer font and numeral support. It does not ship `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.30 MB.
+
+## Showcase
+
+### Control panel
+
+<p align="center">
+  <img src="assets/screenshots/control-panel.png" alt="OxideWall control panel showing Library, Widgets, Taskbar, History, Schedule, and Settings navigation" width="100%" />
+</p>
+
+### Widget skins (12 of 18 shown)
+
+<p align="center">
+  <img src="assets/screenshots/skins-showcase.png" alt="Twelve of eighteen OxideWall widget skins showing Clock and System Monitor pairs" width="100%" />
+</p>
+
+### Khmer numerals, dates, and fonts on any skin
+
+<p align="center">
+  <img src="assets/screenshots/khmer-showcase.png" alt="Khmer numerals, weekdays, months, and fonts rendered across Mond, Summer, Minecraft, and Y2K skins" width="100%" />
+</p>
+
+### Audio visualizer modes (6 modes × 4 color palettes)
+
+<p align="center">
+  <img src="assets/screenshots/visualizer-modes.png" alt="OxideWall six-mode WASAPI loopback audio visualizer: Bars, Mirror, Wave, Dots, Ring, and Orb" width="100%" />
+</p>
+
+### Windows 11 taskbar styling
+
+<p align="center">
+  <img src="assets/screenshots/taskbar-showcase.png" alt="Live Windows 11 26H2 taskbar capture across Clear, Blur, Acrylic, Tinted, Clear + Soft Pill, and Restored states" width="100%" />
+</p>
 
 ## What is inside
 
@@ -37,8 +69,8 @@ Widgets render with a pure-Rust premultiplied BGRA canvas (`RgbaCanvas` in `src/
 | --- | --- |
 | Clock and date | 12-hour or 24-hour time, optional seconds, day, and date. Click-through when locked. |
 | System monitor | Live CPU load, RAM usage, and fixed-drive storage (`C:`, `D:`, up to four drives, auto-scaled in GB or TB). |
-| Media (Now Playing) | Windows SMTC session metadata from Brave, Chrome, Edge, Firefox, Spotify, or VLC, with previous, play or pause, and next buttons. |
-| Audio visualizer | WASAPI loopback capture fed into a pure-Rust 512-point Hann-windowed radix-2 Cooley-Tukey FFT mapped to 24 logarithmic bands. Supports `Bars` and `Ring` modes and sends zero frame updates during silence. |
+| Media (Now Playing) | Windows SMTC session metadata from Brave, Chrome, Edge, Firefox, Spotify, or VLC, with previous, play or pause, and next buttons plus an optional toggleable album or video thumbnail (`media_show_thumbnail`). |
+| Audio visualizer | WASAPI loopback capture fed into a pure-Rust 512-point Hann-windowed radix-2 Cooley-Tukey FFT mapped to 24 logarithmic bands. Supports 6 modes (`Bars`, `Mirror`, `Wave`, `Dots`, `Ring`, `Orb`) and 4 palettes (`Skin`, `Rainbow`, `Sunset`, `Aurora`), and sends zero frame updates during silence. |
 | Network speed | Live download and upload rates plus a 28-point dual sparkline from 64-bit `GetIfTable2` counters. |
 | GPU and VRAM | Adapter name, GPU utilization, dedicated VRAM usage, and NVIDIA temperature via runtime-loaded `nvml.dll`. Falls back to DXGI and PDH 3D counters on AMD and Intel. |
 | Shortcut dock | Up to eight clickable launcher buttons that open apps or folders through `ShellExecuteW` on click only. |
@@ -48,9 +80,9 @@ Widgets render with a pure-Rust premultiplied BGRA canvas (`RgbaCanvas` in `src/
 | Pomodoro timer | Standalone focus and break timer rendered with per-pixel alpha so frameless skins draw no background box. |
 | Desk hub | Single tabbed card combining notes, to-do items, and the Pomodoro timer. |
 
-### Twelve widget skins
+### Eighteen widget skins
 
-Every skin uses its own display font face, layout geometry, and procedural artwork. You can override the skin, font, frame mode (`Default`, `Card`, or `Frameless`), scale (`60%` to `200%`), opacity (`43%` to `100%`), and accent color per widget.
+Every skin uses its own display font face, layout geometry, and procedural artwork. You can set a global font across all widgets or override the skin, font, frame mode (`Default`, `Card`, or `Frameless`), scale (`60%` to `200%`), opacity (`43%` to `100%`), and accent color per widget.
 
 - **Obsidian.** `Segoe UI` rounded control card with circular gauges and clean storage bars.
 - **Mond.** `Bahnschrift` frameless uppercase typography with optical pixel centering.
@@ -64,11 +96,34 @@ Every skin uses its own display font face, layout geometry, and procedural artwo
 - **Mecha.** `OCR A Extended` and `Consolas` gunmetal cockpit with diagonal orange hazard stripes, lime corner tabs, and unit serial tags.
 - **Ghibli.** `Palatino Linotype` forest-teal card with a double gold frame, corner diamonds, and warm bokeh dots.
 - **Vapor.** `Century Gothic` twilight gradient card with a sliced sunset orb and a receding cyan perspective grid.
+- **Summer.** `Arial Rounded MT Bold` and `Calibri` tropical coastal gradient card with a soft sun orb and layered ocean waves.
+- **Minecraft.** `Lucida Console` and `Consolas` blocky inventory panel with a pixel grass rim, beveled 3D border, and segmented XP-style meters.
+- **Y2K.** `Verdana` and `Tahoma` liquid chrome card with glossy sheen and starburst accents.
+- **Pop Art.** `Arial Black` and `Franklin Gothic Medium` cream comic panel with a bold magenta offset shadow and halftone pop colors.
+- **Lo-Fi.** `Cambria` and `Calibri` rainy indigo dusk card with diagonal rain streaks and warm lamp bokeh.
+- **Nordic.** `Franklin Gothic Book` Polar Night slate card with muted frost accents and crisp hairline bars.
+
+### Khmer typography and numerals
+
+Khmer works independently of the active skin—you can keep any layout (`Mond`, `Summer`, `Minecraft`, `Y2K`, and the rest) while switching fonts or numerals:
+
+- **Four Windows Khmer fonts.** Select `Leelawadee UI`, `Khmer UI`, `DaunPenh`, or `MoolBoran` as a global font (`global_font`) or per-widget override.
+- **Khmer numerals and dates.** Enabling `khmer_numerals` renders digits as `០-៩` plus Khmer weekdays and months across widgets without changing the skin artwork.
+- **Shaping and sizing safeguards.** When text contains Khmer glyphs on a non-Khmer skin font, `RgbaCanvas::draw_alpha_text` switches to `Leelawadee UI` and zeroes `SetTextCharacterExtra` so Uniscribe keeps coeng subscripts and vowel signs intact. `MoolBoran` and `DaunPenh` receive a `1.42x` optical height boost, and `MoolBoran` drops faux-bold on small labels to stay crisp.
+
+### Windows 11 taskbar styling
+
+`src/win32/taskbar.rs` and the companion pure-Rust XAML diagnostics TAP DLL (`tap/src/lib.rs`, `oxidewall_tap.dll`) style the live Windows 11 taskbar without restarting Explorer:
+
+- **Five appearance modes.** `Default`, `Clear`, `Blur`, `Acrylic`, and `Tinted` with configurable RGB tint color and alpha.
+- **Floating rounded dock.** Optional `floating` mode with adjustable `corner_radius`, `margin_x`, and `margin_y` via `SetWindowRgn`.
+- **Dynamic maximized override.** Switch to a separate taskbar appearance automatically when a window is maximized (`dynamic_maximized`).
+- **Clean restore and upgrades.** Disabling taskbar styling restores stock appearance. Inno Setup uses `CloseApplicationsFilter=*.exe` plus in-place NTFS rename so upgrades never prompt to close Windows Explorer.
 
 ### Layout tools and presets
 
 - **Interactive 16:9 preview.** Drag any enabled widget inside the **Widgets** page preview to position it against your primary monitor resolution with optional 16-pixel grid snapping.
-- **Presets.** Ships with four built-in presets (`Clean Mond`, `Cyber Gaming`, `Sunset Robik`, `Study Focus`), custom save and delete slots (up to 20), and JSON or TOML import and export. Applying a preset keeps your notes, to-do items, dock shortcuts, and photo.
+- **Presets.** Ships with six built-in presets (`Clean Mond`, `Cyber Gaming`, `Sunset Robik`, `Study Focus`, `Summer Coast`, `Minecraft Desk`), custom save and delete slots (up to 20), and JSON or TOML import and export. Applying a preset keeps your notes, to-do items, dock shortcuts, photo, global font, and Khmer numeral setting.
 
 ## How it works
 
@@ -84,6 +139,8 @@ oxidewall.exe --daemon (background service)
   |- src/player/mf.rs       D3D11 + DXGI + DirectComposition + Media Foundation video loop
   |- src/player/web.rs      Sandboxed WebView2 host for local HTML wallpapers
   |- src/win32/watcher.rs   Tracks fullscreen apps, maximized windows, battery, and app rules
+  |- src/win32/taskbar.rs   Controls taskbar modes, floating dock region, and TAP shared memory
+  |- tap/src/lib.rs         In-process Windows 11 XAML TAP DLL (`oxidewall_tap.dll`)
   |- src/scheduler.rs       Drives playlist rotation and time-of-day switching
   |- src/widgets.rs         Pure-Rust RgbaCanvas renderer and Win32 layered widget windows
   |- src/audio.rs           WASAPI loopback capture and 512-point FFT thread
@@ -148,19 +205,20 @@ Use these commands to confirm the counts referenced in this document:
 cargo test --quiet
 ```
 
-The suite reports 35 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
+The suite reports 43 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
 
 ## Project layout
 
 ```text
 assets/logo/          Final SVG symbol and app icon variants
-assets/screenshots/   Desktop screenshot used in this README
+assets/screenshots/   README showcase captures (desktop, UI, skins, Khmer, visualizer, taskbar)
 assets/               Compiled ICO and raw RGBA icons embedded by build.rs
 installer/            Inno Setup script and PowerShell build script
 src/player/           Media Foundation video engine and WebView2 host
 src/ui/               eframe control panel and custom vector icons
-src/win32/            WorkerW attachment, monitor math, and occlusion watcher
+src/win32/            WorkerW attachment, monitor math, occlusion watcher, taskbar control
 src/                  Daemon, IPC, widgets, audio FFT, telemetry, media, scheduler, config
+tap/                  Pure-Rust Windows 11 XAML TAP DLL (oxidewall_tap.dll)
 ```
 
 ## Notes and limitations

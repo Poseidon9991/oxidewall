@@ -7,14 +7,15 @@ use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreatePolygonRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GdiFlush, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextCharacterExtra, SetTextColor,
-    SetWindowRgn, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FF_SWISS, FW_BOLD, FW_LIGHT, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CreateFontIndirectW, CreateFontW, CreatePen, CreatePolygonRgn, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush,
+    GetObjectW, GetTextFaceW, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect, SelectObject,
+    SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextCharacterExtra, SetTextColor, SetWindowRgn,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_SWISS, FW_BOLD, FW_LIGHT, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW,
     OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT, WINDING,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -279,41 +280,57 @@ struct Palette {
     mecha: bool,
     ghibli: bool,
     vapor: bool,
+    summer: bool,
+    minecraft: bool,
+    y2k: bool,
+    pop: bool,
+    lofi: bool,
+    nordic: bool,
+}
+
+fn pal_base() -> Palette {
+    Palette {
+        bg: Rgb::new(17, 19, 24),
+        bg2: Rgb::new(17, 19, 24),
+        surface: Rgb::new(27, 31, 39),
+        input: Rgb::new(22, 25, 32),
+        border: Rgb::new(48, 56, 70),
+        accent: Rgb::new(232, 106, 31),
+        accent2: Rgb::new(56, 189, 248),
+        accent3: Rgb::new(245, 158, 11),
+        done: Rgb::new(74, 222, 128),
+        track: Rgb::new(52, 60, 76),
+        text: Rgb::new(236, 239, 244),
+        text_sec: Rgb::new(154, 164, 178),
+        text_muted: Rgb::new(108, 118, 134),
+        frameless: false,
+        scanlines: false,
+        chamfer: false,
+        brackets: false,
+        segmented: false,
+        gradient_bg: false,
+        robik: false,
+        neon: false,
+        mond: false,
+        retro: false,
+        minimal: false,
+        sakura: false,
+        manga: false,
+        mecha: false,
+        ghibli: false,
+        vapor: false,
+        summer: false,
+        minecraft: false,
+        y2k: false,
+        pop: false,
+        lofi: false,
+        nordic: false,
+    }
 }
 
 fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
     let mut pal = match style {
-        WidgetStyle::Obsidian => Palette {
-            bg: Rgb::new(17, 19, 24),
-            bg2: Rgb::new(17, 19, 24),
-            surface: Rgb::new(27, 31, 39),
-            input: Rgb::new(22, 25, 32),
-            border: Rgb::new(48, 56, 70),
-            accent: Rgb::new(232, 106, 31),
-            accent2: Rgb::new(56, 189, 248),
-            accent3: Rgb::new(245, 158, 11),
-            done: Rgb::new(74, 222, 128),
-            track: Rgb::new(52, 60, 76),
-            text: Rgb::new(236, 239, 244),
-            text_sec: Rgb::new(154, 164, 178),
-            text_muted: Rgb::new(108, 118, 134),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
-        },
+        WidgetStyle::Obsidian => pal_base(),
         WidgetStyle::Mond => Palette {
             bg: Rgb::new(14, 16, 22),
             bg2: Rgb::new(14, 16, 22),
@@ -329,21 +346,8 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text_sec: Rgb::new(220, 226, 236),
             text_muted: Rgb::new(168, 178, 194),
             frameless: true,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
             mond: true,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Robik => Palette {
             bg: Rgb::new(22, 17, 26),
@@ -359,22 +363,9 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(255, 246, 238),
             text_sec: Rgb::new(226, 196, 180),
             text_muted: Rgb::new(158, 126, 118),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
             gradient_bg: true,
             robik: true,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Minimal => Palette {
             bg: Rgb::new(14, 16, 22),
@@ -391,21 +382,8 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text_sec: Rgb::new(212, 220, 234),
             text_muted: Rgb::new(156, 166, 182),
             frameless: true,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
             minimal: true,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Cyber => Palette {
             bg: Rgb::new(7, 12, 20),
@@ -421,22 +399,11 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(228, 248, 255),
             text_sec: Rgb::new(122, 208, 232),
             text_muted: Rgb::new(72, 124, 150),
-            frameless: false,
             scanlines: true,
             chamfer: true,
             brackets: true,
             segmented: true,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Retro => Palette {
             bg: Rgb::new(18, 13, 9),
@@ -452,22 +419,10 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(255, 216, 128),
             text_sec: Rgb::new(224, 152, 56),
             text_muted: Rgb::new(148, 100, 44),
-            frameless: false,
             scanlines: true,
-            chamfer: false,
-            brackets: false,
             segmented: true,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
             retro: true,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Neon => Palette {
             bg: Rgb::new(19, 11, 38),
@@ -483,22 +438,9 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(244, 240, 255),
             text_sec: Rgb::new(188, 178, 226),
             text_muted: Rgb::new(124, 114, 168),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
             gradient_bg: true,
-            robik: false,
             neon: true,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Sakura => Palette {
             bg: Rgb::new(44, 24, 38),
@@ -514,25 +456,11 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(255, 245, 248),
             text_sec: Rgb::new(240, 198, 212),
             text_muted: Rgb::new(186, 134, 154),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
             gradient_bg: true,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
             sakura: true,
-            manga: false,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Manga => Palette {
-            // Iconic light paper comic panel with thick jet-black ink & crimson accent!
             bg: Rgb::new(250, 246, 238),
             bg2: Rgb::new(242, 236, 224),
             surface: Rgb::new(236, 230, 216),
@@ -546,25 +474,10 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(16, 16, 20),
             text_sec: Rgb::new(62, 60, 68),
             text_muted: Rgb::new(112, 108, 116),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
             manga: true,
-            mecha: false,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Mecha => Palette {
-            // Evangelion / Gundam tactical cockpit: gunmetal + warning orange + acid-lime
             bg: Rgb::new(16, 18, 22),
             bg2: Rgb::new(11, 13, 16),
             surface: Rgb::new(28, 32, 38),
@@ -578,25 +491,12 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(244, 246, 240),
             text_sec: Rgb::new(194, 202, 188),
             text_muted: Rgb::new(124, 132, 120),
-            frameless: false,
-            scanlines: false,
             chamfer: true,
-            brackets: false,
             segmented: true,
-            gradient_bg: false,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
             mecha: true,
-            ghibli: false,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Ghibli => Palette {
-            // Cozy forest-teal storybook with warm cream ink, honey-gold & leaf-sage
             bg: Rgb::new(24, 42, 36),
             bg2: Rgb::new(16, 30, 27),
             surface: Rgb::new(36, 58, 49),
@@ -610,25 +510,11 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(251, 242, 223),
             text_sec: Rgb::new(214, 212, 186),
             text_muted: Rgb::new(152, 162, 140),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
             gradient_bg: true,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
             ghibli: true,
-            vapor: false,
+            ..pal_base()
         },
         WidgetStyle::Vapor => Palette {
-            // 80s City-Pop / Vaporwave anime twilight
             bg: Rgb::new(30, 14, 58),
             bg2: Rgb::new(72, 18, 78),
             surface: Rgb::new(48, 22, 76),
@@ -642,22 +528,116 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             text: Rgb::new(255, 248, 255),
             text_sec: Rgb::new(220, 204, 248),
             text_muted: Rgb::new(160, 134, 204),
-            frameless: false,
-            scanlines: false,
-            chamfer: false,
-            brackets: false,
-            segmented: false,
             gradient_bg: true,
-            robik: false,
-            neon: false,
-            mond: false,
-            retro: false,
-            minimal: false,
-            sakura: false,
-            manga: false,
-            mecha: false,
-            ghibli: false,
             vapor: true,
+            ..pal_base()
+        },
+        WidgetStyle::Summer => Palette {
+            bg: Rgb::new(16, 56, 70),
+            bg2: Rgb::new(44, 34, 52),
+            surface: Rgb::new(24, 72, 86),
+            input: Rgb::new(14, 42, 54),
+            border: Rgb::new(255, 196, 86),
+            accent: Rgb::new(255, 114, 92),
+            accent2: Rgb::new(45, 212, 191),
+            accent3: Rgb::new(255, 209, 102),
+            done: Rgb::new(74, 222, 160),
+            track: Rgb::new(34, 82, 96),
+            text: Rgb::new(255, 250, 240),
+            text_sec: Rgb::new(212, 236, 232),
+            text_muted: Rgb::new(138, 184, 188),
+            gradient_bg: true,
+            summer: true,
+            ..pal_base()
+        },
+        WidgetStyle::Minecraft => Palette {
+            bg: Rgb::new(38, 36, 34),
+            bg2: Rgb::new(26, 23, 21),
+            surface: Rgb::new(58, 54, 50),
+            input: Rgb::new(24, 22, 20),
+            border: Rgb::new(92, 178, 56),
+            accent: Rgb::new(128, 255, 32),
+            accent2: Rgb::new(74, 237, 217),
+            accent3: Rgb::new(252, 219, 5),
+            done: Rgb::new(128, 255, 32),
+            track: Rgb::new(24, 28, 22),
+            text: Rgb::new(244, 246, 242),
+            text_sec: Rgb::new(196, 204, 192),
+            text_muted: Rgb::new(132, 140, 128),
+            segmented: true,
+            minecraft: true,
+            ..pal_base()
+        },
+        WidgetStyle::Y2K => Palette {
+            bg: Rgb::new(24, 34, 52),
+            bg2: Rgb::new(13, 20, 34),
+            surface: Rgb::new(36, 50, 76),
+            input: Rgb::new(16, 24, 40),
+            border: Rgb::new(184, 206, 238),
+            accent: Rgb::new(56, 189, 248),
+            accent2: Rgb::new(163, 255, 18),
+            accent3: Rgb::new(226, 236, 255),
+            done: Rgb::new(163, 255, 18),
+            track: Rgb::new(40, 56, 84),
+            text: Rgb::new(244, 249, 255),
+            text_sec: Rgb::new(192, 214, 240),
+            text_muted: Rgb::new(128, 152, 184),
+            gradient_bg: true,
+            y2k: true,
+            ..pal_base()
+        },
+        WidgetStyle::Pop => Palette {
+            bg: Rgb::new(255, 249, 214),
+            bg2: Rgb::new(255, 244, 194),
+            surface: Rgb::new(255, 255, 255),
+            input: Rgb::new(255, 253, 242),
+            border: Rgb::new(14, 14, 18),
+            accent: Rgb::new(255, 46, 147),
+            accent2: Rgb::new(37, 99, 235),
+            accent3: Rgb::new(0, 194, 255),
+            done: Rgb::new(16, 185, 129),
+            track: Rgb::new(236, 224, 168),
+            text: Rgb::new(14, 14, 18),
+            text_sec: Rgb::new(48, 46, 58),
+            text_muted: Rgb::new(102, 96, 112),
+            pop: true,
+            ..pal_base()
+        },
+        WidgetStyle::LoFi => Palette {
+            bg: Rgb::new(27, 24, 48),
+            bg2: Rgb::new(18, 16, 34),
+            surface: Rgb::new(40, 35, 68),
+            input: Rgb::new(22, 20, 40),
+            border: Rgb::new(245, 185, 113),
+            accent: Rgb::new(245, 185, 113),
+            accent2: Rgb::new(184, 156, 255),
+            accent3: Rgb::new(232, 140, 165),
+            done: Rgb::new(134, 224, 178),
+            track: Rgb::new(54, 48, 86),
+            text: Rgb::new(248, 242, 232),
+            text_sec: Rgb::new(206, 196, 224),
+            text_muted: Rgb::new(144, 134, 172),
+            gradient_bg: true,
+            lofi: true,
+            ..pal_base()
+        },
+        WidgetStyle::Nordic => Palette {
+            bg: Rgb::new(46, 52, 64),
+            bg2: Rgb::new(36, 41, 51),
+            surface: Rgb::new(59, 66, 82),
+            input: Rgb::new(38, 43, 54),
+            border: Rgb::new(136, 192, 208),
+            accent: Rgb::new(136, 192, 208),
+            accent2: Rgb::new(163, 190, 140),
+            accent3: Rgb::new(129, 161, 193),
+            done: Rgb::new(163, 190, 140),
+            track: Rgb::new(67, 76, 94),
+            text: Rgb::new(236, 239, 244),
+            text_sec: Rgb::new(216, 222, 233),
+            text_muted: Rgb::new(148, 160, 180),
+            gradient_bg: true,
+            nordic: true,
+            ..pal_base()
         },
     };
 
@@ -677,9 +657,11 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
             pal.border = a.mix(Rgb::new(58, 62, 76), 0.55);
             pal.accent2 = a.shift_hue_cool();
             pal.accent3 = a.mix(Rgb::new(255, 255, 255), 0.18);
-        } else if pal.neon {
+        } else if pal.neon || pal.y2k || pal.summer || pal.lofi || pal.nordic {
             pal.accent2 = a.shift_hue_cool();
             pal.border = a;
+        } else if pal.sakura || pal.ghibli {
+            pal.border = a.mix(pal.text, 0.25);
         } else if pal.cyber_like() {
             pal.border = a;
         }
@@ -690,6 +672,9 @@ fn palette_for(style: WidgetStyle, custom_accent: Option<[u8; 3]>) -> Palette {
 impl Palette {
     fn cyber_like(self) -> bool {
         self.chamfer || self.retro
+    }
+    fn is_light(self) -> bool {
+        self.manga || self.pop
     }
 }
 
@@ -797,6 +782,12 @@ fn base_size_for_drives(
                 WidgetStyle::Mecha => (302, 48 + (2 + n) * 28),
                 WidgetStyle::Ghibli => (292, 126 + if n > 0 { 16 + n * 24 } else { 0 }),
                 WidgetStyle::Vapor => (302, 52 + (2 + n) * 28),
+                WidgetStyle::Summer => (296, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
+                WidgetStyle::Minecraft => (302, 54 + (2 + n) * 28),
+                WidgetStyle::Y2K => (306, 52 + (2 + n) * 27),
+                WidgetStyle::Pop => (304, 52 + (2 + n) * 29),
+                WidgetStyle::LoFi => (296, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
+                WidgetStyle::Nordic => (288, 126 + if n > 0 { 16 + n * 25 } else { 0 }),
             }
         }
         _ => base_size(kind, style),
@@ -839,6 +830,12 @@ fn base_size(kind: WidgetKind, style: WidgetStyle) -> (i32, i32) {
             WidgetStyle::Mecha => (296, 118),
             WidgetStyle::Ghibli => (290, 122),
             WidgetStyle::Vapor => (298, 124),
+            WidgetStyle::Summer => (310, 124),
+            WidgetStyle::Minecraft => (308, 120),
+            WidgetStyle::Y2K => (314, 122),
+            WidgetStyle::Pop => (312, 128),
+            WidgetStyle::LoFi => (300, 118),
+            WidgetStyle::Nordic => (294, 116),
         },
         WidgetKind::SysMon => base_size_for_drives(kind, style, VisualizerMode::Bars, 2),
         WidgetKind::Media => match style {
@@ -854,6 +851,12 @@ fn base_size(kind: WidgetKind, style: WidgetStyle) -> (i32, i32) {
             WidgetStyle::Mecha => (380, 120),
             WidgetStyle::Ghibli => (374, 120),
             WidgetStyle::Vapor => (380, 122),
+            WidgetStyle::Summer => (384, 122),
+            WidgetStyle::Minecraft => (382, 122),
+            WidgetStyle::Y2K => (386, 120),
+            WidgetStyle::Pop => (386, 124),
+            WidgetStyle::LoFi => (376, 120),
+            WidgetStyle::Nordic => (368, 116),
         },
         WidgetKind::Visualizer => (336, 112),
         WidgetKind::Desk => (300, 264),
@@ -872,6 +875,12 @@ fn base_size(kind: WidgetKind, style: WidgetStyle) -> (i32, i32) {
             WidgetStyle::Mecha => (292, 186),
             WidgetStyle::Ghibli => (282, 186),
             WidgetStyle::Vapor => (288, 188),
+            WidgetStyle::Summer => (288, 186),
+            WidgetStyle::Minecraft => (290, 188),
+            WidgetStyle::Y2K => (286, 184),
+            WidgetStyle::Pop => (292, 190),
+            WidgetStyle::LoFi => (282, 186),
+            WidgetStyle::Nordic => (276, 184),
         },
         WidgetKind::Network => (284, 118),
         WidgetKind::Gpu => (292, 128),
@@ -1051,6 +1060,76 @@ fn font_face_for(style: WidgetStyle) -> &'static str {
         WidgetStyle::Mecha => "OCR A Extended",
         WidgetStyle::Ghibli => "Palatino Linotype",
         WidgetStyle::Vapor => "Century Gothic",
+        WidgetStyle::Summer => "Arial Rounded MT Bold",
+        WidgetStyle::Minecraft => "Lucida Console",
+        WidgetStyle::Y2K => "Verdana",
+        WidgetStyle::Pop => "Arial Black",
+        WidgetStyle::LoFi => "Cambria",
+        WidgetStyle::Nordic => "Franklin Gothic Book",
+    }
+}
+
+fn to_khmer_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '0'..='9' => char::from_u32(0x17E0 + (c as u32 - '0' as u32)).unwrap_or(c),
+            other => other,
+        })
+        .collect()
+}
+
+fn fmt_num(s: String, khmer: bool) -> String {
+    if khmer {
+        to_khmer_digits(&s)
+    } else {
+        s
+    }
+}
+
+fn contains_khmer(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{1780}'..='\u{17FF}').contains(&c) || ('\u{19E0}'..='\u{19FF}').contains(&c))
+}
+
+fn is_khmer_face(face: &str) -> bool {
+    let f = face.to_ascii_lowercase();
+    f.contains("leelawadee") || f.contains("khmer") || f.contains("daunpenh") || f.contains("moolboran")
+}
+
+fn weekday_kh(dow: u16) -> &'static str {
+    match dow {
+        0 => "ថ្ងៃអាទិត្យ",
+        1 => "ថ្ងៃចន្ទ",
+        2 => "ថ្ងៃអង្គារ",
+        3 => "ថ្ងៃពុធ",
+        4 => "ថ្ងៃព្រហស្បតិ៍",
+        5 => "ថ្ងៃសុក្រ",
+        _ => "ថ្ងៃសៅរ៍",
+    }
+}
+
+fn month_kh(m: u16) -> &'static str {
+    match m {
+        1 => "មករា",
+        2 => "កុម្ភៈ",
+        3 => "មីនា",
+        4 => "មេសា",
+        5 => "ឧសភា",
+        6 => "មិថុនា",
+        7 => "កក្កដា",
+        8 => "សីហា",
+        9 => "កញ្ញា",
+        10 => "តុលា",
+        11 => "វិច្ឆិកា",
+        _ => "ធ្នូ",
+    }
+}
+
+fn short_day(day_name: &str, khmer: bool) -> &str {
+    if khmer {
+        day_name
+    } else {
+        &day_name[..day_name.len().min(3)]
     }
 }
 
@@ -1100,7 +1179,7 @@ unsafe fn build_fonts(
     let ov_face = font_override.map(WidgetFont::face_name);
     let face = ov_face.unwrap_or_else(|| font_face_for(style));
     let body_face = ov_face.unwrap_or(match style {
-        WidgetStyle::Retro | WidgetStyle::Cyber | WidgetStyle::Mecha => "Consolas",
+        WidgetStyle::Retro | WidgetStyle::Cyber | WidgetStyle::Mecha | WidgetStyle::Minecraft => "Consolas",
         WidgetStyle::Minimal => "Corbel",
         WidgetStyle::Robik => "Trebuchet MS",
         WidgetStyle::Neon => "Candara",
@@ -1108,11 +1187,14 @@ unsafe fn build_fonts(
         WidgetStyle::Sakura | WidgetStyle::Manga => "Yu Gothic UI",
         WidgetStyle::Ghibli => "Palatino Linotype",
         WidgetStyle::Vapor => "Century Gothic",
-        WidgetStyle::Obsidian => "Segoe UI",
+        WidgetStyle::Summer | WidgetStyle::LoFi => "Calibri",
+        WidgetStyle::Y2K => "Tahoma",
+        WidgetStyle::Pop => "Franklin Gothic Medium",
+        WidgetStyle::Obsidian | WidgetStyle::Nordic => "Segoe UI",
     });
     let time_face = ov_face.unwrap_or(face);
     let badge_face = ov_face.unwrap_or(match style {
-        WidgetStyle::Cyber | WidgetStyle::Retro | WidgetStyle::Mecha => "Consolas",
+        WidgetStyle::Cyber | WidgetStyle::Retro | WidgetStyle::Mecha | WidgetStyle::Minecraft => "Consolas",
         WidgetStyle::Minimal => "Corbel",
         WidgetStyle::Robik => "Trebuchet MS",
         WidgetStyle::Neon => "Candara",
@@ -1120,7 +1202,10 @@ unsafe fn build_fonts(
         WidgetStyle::Sakura | WidgetStyle::Manga => "Yu Gothic UI",
         WidgetStyle::Ghibli => "Palatino Linotype",
         WidgetStyle::Vapor => "Century Gothic",
-        WidgetStyle::Obsidian => "Segoe UI",
+        WidgetStyle::Summer | WidgetStyle::LoFi => "Calibri",
+        WidgetStyle::Y2K => "Tahoma",
+        WidgetStyle::Pop => "Franklin Gothic Medium",
+        WidgetStyle::Obsidian | WidgetStyle::Nordic => "Segoe UI",
     });
     let display_weight = match (style, font_override) {
         (WidgetStyle::Cyber | WidgetStyle::Mecha, None) => FW_NORMAL.0 as i32,
@@ -1141,17 +1226,24 @@ unsafe fn build_fonts(
     } else {
         44
     };
+    let is_tall_khmer = matches!(font_override, Some(WidgetFont::MoolBoran | WidgetFont::DaunPenh));
+    let is_mool = matches!(font_override, Some(WidgetFont::MoolBoran));
+    let kh_boost = if is_tall_khmer { 1.42_f32 } else { 1.0_f32 };
+    let hs = |px: i32| sc(px, scale * kh_boost);
+    let sm_weight = if is_mool { FW_NORMAL.0 as i32 } else { FW_BOLD.0 as i32 };
+    let semi_weight = if is_mool { FW_NORMAL.0 as i32 } else { FW_SEMIBOLD.0 as i32 };
+    let badge_px = if is_mool { 11 } else { 10 };
     Fonts {
-        hero: create_ui_font(face, sc(32, scale), display_weight, aa_only),
-        num_xl: create_ui_font(time_face, sc(xl_px, scale), time_weight, aa_only),
-        time_lg: create_ui_font(time_face, sc(38, scale), time_weight, aa_only),
-        time_lg_light: create_ui_font(time_face, sc(38, scale), FW_LIGHT.0 as i32, aa_only),
-        time_md: create_ui_font(time_face, sc(26, scale), display_weight, aa_only),
-        num_sm: create_ui_font(body_face, sc(19, scale), FW_BOLD.0 as i32, aa_only),
-        title: create_ui_font(body_face, sc(15, scale), FW_SEMIBOLD.0 as i32, aa_only),
-        body: create_ui_font(body_face, sc(13, scale), FW_NORMAL.0 as i32, aa_only),
-        small: create_ui_font(body_face, sc(12, scale), FW_NORMAL.0 as i32, aa_only),
-        badge: create_ui_font(badge_face, sc(10, scale), FW_SEMIBOLD.0 as i32, aa_only),
+        hero: create_ui_font(face, hs(32), display_weight, aa_only),
+        num_xl: create_ui_font(time_face, hs(xl_px), time_weight, aa_only),
+        time_lg: create_ui_font(time_face, hs(38), time_weight, aa_only),
+        time_lg_light: create_ui_font(time_face, hs(38), FW_LIGHT.0 as i32, aa_only),
+        time_md: create_ui_font(time_face, hs(26), display_weight, aa_only),
+        num_sm: create_ui_font(body_face, hs(19), sm_weight, aa_only),
+        title: create_ui_font(body_face, hs(15), semi_weight, aa_only),
+        body: create_ui_font(body_face, hs(13), FW_NORMAL.0 as i32, aa_only),
+        small: create_ui_font(body_face, hs(12), FW_NORMAL.0 as i32, aa_only),
+        badge: create_ui_font(badge_face, hs(badge_px), semi_weight, aa_only),
     }
 }
 
@@ -1622,6 +1714,78 @@ impl RgbaCanvas {
         }
     }
 
+    fn draw_summer_waves(&mut self, top_y: i32, c1: Rgb, c2: Rgb, rad: f32) {
+        let cx = self.w as f32 * 0.5;
+        let cy = self.h as f32 * 0.5;
+        let span = (self.h - top_y).max(1) as f32;
+        for y in top_y.max(0)..self.h {
+            let py = y as f32 + 0.5;
+            for x in 0..self.w {
+                let px = x as f32 + 0.5;
+                if sd_rounded_box(px, py, cx, cy, cx, cy, rad) > 0.0 {
+                    continue;
+                }
+                let w1 = top_y as f32 + span * 0.35 + ((px * 0.045).sin() * span * 0.22);
+                let w2 = top_y as f32 + span * 0.62 + ((px * 0.055 + 1.8).cos() * span * 0.18);
+                if py >= w1 {
+                    self.blend_px(x, y, c1, 0.26);
+                }
+                if py >= w2 {
+                    self.blend_px(x, y, c2, 0.30);
+                }
+            }
+        }
+    }
+
+    fn draw_minecraft_grass_rim(&mut self, grass: Rgb, grass_hi: Rgb, dirt: Rgb) {
+        let px_sz = 4i32;
+        let cols = (self.w + px_sz - 1) / px_sz;
+        for c in 0..cols {
+            let x0 = c * px_sz;
+            let x1 = (x0 + px_sz).min(self.w);
+            let tooth = match c % 5 {
+                0 => 2,
+                1 => 3,
+                2 => 2,
+                3 => 4,
+                _ => 2,
+            };
+            let grass_bot = tooth * px_sz / 2;
+            self.fill_rect(x0, 2, x1, grass_bot.min(self.h), if c % 2 == 0 { grass } else { grass_hi }, 235);
+            self.fill_rect(x0, grass_bot.min(self.h), x1, (grass_bot + 3).min(self.h), dirt, 220);
+        }
+    }
+
+    fn draw_starburst(&mut self, cx: f32, cy: f32, r: f32, color: Rgb, alpha: u8) {
+        let x0 = (cx - r).floor() as i32 - 2;
+        let x1 = (cx + r).ceil() as i32 + 2;
+        let y0 = (cy - r).floor() as i32 - 2;
+        let y1 = (cy + r).ceil() as i32 + 2;
+        let a_max = alpha as f32 / 255.0;
+        for y in y0.max(0)..y1.min(self.h) {
+            let dy = (y as f32 + 0.5 - cy).abs();
+            for x in x0.max(0)..x1.min(self.w) {
+                let dx = (x as f32 + 0.5 - cx).abs();
+                let u = (dx / r).max(0.0);
+                let v = (dy / r).max(0.0);
+                let d = (u.powf(0.45) + v.powf(0.45)) - 1.0;
+                if d <= 0.15 {
+                    let cov = ((0.15 - d) / 0.25).clamp(0.0, 1.0);
+                    self.blend_px(x, y, color, cov * a_max);
+                }
+            }
+        }
+    }
+
+    fn draw_lofi_rain(&mut self, color: Rgb) {
+        for i in 0..7 {
+            let rx = (self.w as f32 * (0.58 + i as f32 * 0.065)).round();
+            let ry = (10 + (i * 19) % 34) as f32;
+            let len = 14.0 + (i % 3) as f32 * 7.0;
+            self.draw_aa_capsule(rx, ry, rx - len * 0.35, ry + len, 0.75, color, 48 + (i % 3) as u8 * 14);
+        }
+    }
+
     fn blit_pbgra_centered(&mut self, photo: &DecodedPhoto, dst_l: i32, dst_t: i32, dst_r: i32, dst_b: i32, round_r: f32) {
         let dw = (dst_r - dst_l).max(1);
         let dh = (dst_b - dst_t).max(1);
@@ -1948,12 +2112,46 @@ impl RgbaCanvas {
         if dib.is_invalid() || bits.is_null() {
             return;
         }
+        let has_khmer = contains_khmer(text);
         let old_bmp = SelectObject(scratch_dc, HGDIOBJ(dib.0));
         let old_f = SelectObject(scratch_dc, HGDIOBJ(font.0));
+        // Auto-fallback to Leelawadee UI when drawing Khmer on non-Khmer skin fonts,
+        // and disable extra letter-spacing so Uniscribe keeps Khmer coeng/vowels intact.
+        let mut temp_kh_font: Option<HFONT> = None;
+        if has_khmer {
+            let mut face_buf = [0u16; 64];
+            let face_len = GetTextFaceW(scratch_dc, Some(&mut face_buf));
+            let cur_face = if face_len > 0 {
+                String::from_utf16_lossy(&face_buf[..face_len as usize])
+                    .trim_end_matches('\0')
+                    .to_string()
+            } else {
+                String::new()
+            };
+            if !is_khmer_face(&cur_face) {
+                let mut lf = LOGFONTW::default();
+                if GetObjectW(
+                    HGDIOBJ(font.0),
+                    std::mem::size_of::<LOGFONTW>() as i32,
+                    Some(&mut lf as *mut LOGFONTW as *mut _),
+                ) > 0
+                {
+                    let kh_wide = to_wide("Leelawadee UI");
+                    let n = kh_wide.len().min(lf.lfFaceName.len());
+                    lf.lfFaceName = [0u16; 32];
+                    lf.lfFaceName[..n].copy_from_slice(&kh_wide[..n]);
+                    let kh_h = CreateFontIndirectW(&lf);
+                    if !kh_h.is_invalid() {
+                        SelectObject(scratch_dc, HGDIOBJ(kh_h.0));
+                        temp_kh_font = Some(kh_h);
+                    }
+                }
+            }
+        }
         let _ = SetBkMode(scratch_dc, OPAQUE);
         SetBkColor(scratch_dc, COLORREF(0));
         SetTextColor(scratch_dc, COLORREF(0x00FF_FFFF));
-        let old_extra = SetTextCharacterExtra(scratch_dc, letter_spacing);
+        let old_extra = SetTextCharacterExtra(scratch_dc, if has_khmer { 0 } else { letter_spacing });
 
         let mut local = mk_rect(0, 0, rw, rh);
         let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
@@ -2026,6 +2224,9 @@ impl RgbaCanvas {
 
         let _ = SetTextCharacterExtra(scratch_dc, old_extra);
         let _ = SelectObject(scratch_dc, old_f);
+        if let Some(kh_h) = temp_kh_font {
+            let _ = DeleteObject(HGDIOBJ(kh_h.0));
+        }
         let _ = SelectObject(scratch_dc, old_bmp);
         let _ = DeleteObject(HGDIOBJ(dib.0));
     }
@@ -2277,56 +2478,80 @@ unsafe fn read_edit_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..got.max(0) as usize])
 }
 
-fn format_clock_full(clock_24h: bool, show_seconds: bool) -> (String, String, String, String, &'static str, u16) {
+fn format_clock_full(
+    clock_24h: bool,
+    show_seconds: bool,
+    khmer: bool,
+) -> (String, String, String, String, &'static str, u16) {
     let st = unsafe { GetLocalTime() };
     let hh = if clock_24h {
-        format!("{:02}", st.wHour)
+        fmt_num(format!("{:02}", st.wHour), khmer)
     } else {
         let h12 = match st.wHour % 12 {
             0 => 12,
             v => v,
         };
-        format!("{:02}", h12)
+        fmt_num(format!("{:02}", h12), khmer)
     };
-    let mm = format!("{:02}", st.wMinute);
+    let mm = fmt_num(format!("{:02}", st.wMinute), khmer);
+    let ss = fmt_num(format!("{:02}", st.wSecond), khmer);
     let time = if clock_24h {
         if show_seconds {
-            format!("{hh}:{mm}:{:02}", st.wSecond)
+            format!("{hh}:{mm}:{ss}")
         } else {
             format!("{hh}:{mm}")
         }
     } else {
-        let suffix = if st.wHour < 12 { "AM" } else { "PM" };
+        let suffix = if khmer {
+            if st.wHour < 12 { "ព្រឹក" } else { "ល្ងាច" }
+        } else if st.wHour < 12 {
+            "AM"
+        } else {
+            "PM"
+        };
         if show_seconds {
-            format!("{hh}:{mm}:{:02} {suffix}", st.wSecond)
+            format!("{hh}:{mm}:{ss} {suffix}")
         } else {
             format!("{hh}:{mm} {suffix}")
         }
     };
-    let day_name = match st.wDayOfWeek {
-        0 => "SUNDAY",
-        1 => "MONDAY",
-        2 => "TUESDAY",
-        3 => "WEDNESDAY",
-        4 => "THURSDAY",
-        5 => "FRIDAY",
-        _ => "SATURDAY",
+    let day_name = if khmer {
+        weekday_kh(st.wDayOfWeek)
+    } else {
+        match st.wDayOfWeek {
+            0 => "SUNDAY",
+            1 => "MONDAY",
+            2 => "TUESDAY",
+            3 => "WEDNESDAY",
+            4 => "THURSDAY",
+            5 => "FRIDAY",
+            _ => "SATURDAY",
+        }
     };
-    let month_full = match st.wMonth {
-        1 => "JANUARY",
-        2 => "FEBRUARY",
-        3 => "MARCH",
-        4 => "APRIL",
-        5 => "MAY",
-        6 => "JUNE",
-        7 => "JULY",
-        8 => "AUGUST",
-        9 => "SEPTEMBER",
-        10 => "OCTOBER",
-        11 => "NOVEMBER",
-        _ => "DECEMBER",
+    let date = if khmer {
+        format!(
+            "{} {} {}",
+            fmt_num(st.wDay.to_string(), true),
+            month_kh(st.wMonth),
+            fmt_num(st.wYear.to_string(), true)
+        )
+    } else {
+        let month_full = match st.wMonth {
+            1 => "JANUARY",
+            2 => "FEBRUARY",
+            3 => "MARCH",
+            4 => "APRIL",
+            5 => "MAY",
+            6 => "JUNE",
+            7 => "JULY",
+            8 => "AUGUST",
+            9 => "SEPTEMBER",
+            10 => "OCTOBER",
+            11 => "NOVEMBER",
+            _ => "DECEMBER",
+        };
+        format!("{} {month_full}, {}", st.wDay, st.wYear)
     };
-    let date = format!("{} {month_full}, {}", st.wDay, st.wYear);
     (time, hh, mm, date, day_name, st.wSecond)
 }
 
@@ -2346,7 +2571,7 @@ unsafe fn apply_desk_region(hwnd: HWND, w: i32, h: i32, style: WidgetStyle, scal
             POINT { x: 0, y: h - cut },
         ];
         CreatePolygonRgn(&pts, WINDING)
-    } else if style == WidgetStyle::Manga {
+    } else if matches!(style, WidgetStyle::Manga | WidgetStyle::Minecraft | WidgetStyle::Pop) {
         CreateRoundRectRgn(0, 0, w + 1, h + 1, 0, 0)
     } else if style == WidgetStyle::Retro {
         CreateRoundRectRgn(0, 0, w + 1, h + 1, sc(6, scale), sc(6, scale))
@@ -2750,6 +2975,8 @@ impl WidgetShared {
                     }
                 }
             }
+            // Subtle gloss hairline immediately beneath the top gradient ribbon
+            cv.fill_rect(sc(14, scale), ribbon_h + 1, w - sc(14, scale), ribbon_h + 2, Rgb::new(255, 255, 255), 28);
             cv.stroke_rounded_rect(0, 0, w, h, rad, bw, border, pal.accent.mix(border, 0.5), 220);
         } else if pal.neon {
             let rad = sc(16, scale) as f32;
@@ -2802,9 +3029,73 @@ impl WidgetShared {
             let sun_r = (h as f32 * 0.25).min(sc(28, scale) as f32);
             cv.draw_vapor_sun(w as f32 - sun_r - sc(18, scale) as f32, sc(14, scale) as f32 + sun_r, sun_r);
             // Soft twilight scrim so foreground digits and buttons stay crisp over the sun orb.
-            cv.fill_rounded_rect(0, 0, w, h, rad, Rgb::new(26, 12, 52), 82);
+            cv.fill_rounded_rect(0, 0, w, h, rad, Rgb::new(26, 12, 52), 112);
             cv.draw_vapor_grid(h - sc(24, scale), h - 4, pal.accent2, 125);
             cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent, pal.accent2, 240);
+        } else if pal.summer {
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            let sun_r = (h as f32 * 0.20).min(sc(22, scale) as f32);
+            let sx = w as f32 - sun_r - sc(18, scale) as f32;
+            let sy = sc(14, scale) as f32 + sun_r;
+            cv.draw_aa_circle_fill(sx, sy, sun_r * 1.45, pal.accent3, 22);
+            cv.draw_aa_circle_fill(sx, sy, sun_r, pal.accent3, 56);
+            cv.draw_aa_circle_fill(sx, sy, sun_r * 0.72, Rgb::new(255, 242, 188), 64);
+            cv.draw_summer_waves(h - sc(32, scale), pal.accent2, pal.accent3, rad);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.3), pal.border, pal.accent2, 225);
+        } else if pal.minecraft {
+            cv.fill_rect(0, 0, w, h, pal.bg, 250);
+            cv.draw_minecraft_grass_rim(Rgb::new(92, 178, 56), Rgb::new(118, 210, 74), Rgb::new(112, 76, 46));
+            // Classic 3D Minecraft inventory bevel border
+            cv.fill_rect(0, 0, w, 2, Rgb::new(164, 168, 160), 235);
+            cv.fill_rect(0, 0, 2, h, Rgb::new(164, 168, 160), 220);
+            cv.fill_rect(0, h - 2, w, h, Rgb::new(18, 18, 18), 245);
+            cv.fill_rect(w - 2, 0, w, h, Rgb::new(18, 18, 18), 245);
+            cv.stroke_rounded_rect(0, 0, w, h, 0.0, bw.max(1.5), border, border, 235);
+        } else if pal.y2k {
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            // Liquid chrome top specular highlight band
+            cv.fill_rounded_rect_grad(
+                sc(4, scale),
+                sc(3, scale),
+                w - sc(4, scale),
+                sc(20, scale),
+                (rad - 3.0).max(4.0),
+                Rgb::new(236, 244, 255),
+                Rgb::new(140, 178, 228),
+                52,
+                false,
+            );
+            cv.draw_starburst(w as f32 - sc(24, scale) as f32, sc(24, scale) as f32, sc(11, scale) as f32, pal.accent3, 220);
+            cv.draw_starburst(w as f32 - sc(42, scale) as f32, sc(36, scale) as f32, sc(5, scale) as f32, pal.accent2, 200);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent3, pal.accent, 235);
+            cv.stroke_rounded_rect(sc(3, scale), sc(3, scale), w - sc(3, scale), h - sc(3, scale), (rad - 2.0).max(4.0), 0.9, Rgb::new(255, 255, 255), pal.accent2, 90);
+        } else if pal.pop {
+            let off = sc(5, scale).max(4);
+            let pw = w - off;
+            let ph = h - off;
+            // Vibrant hot-magenta hard offset block shadow
+            cv.fill_rect(off, off, w, h, pal.accent, 248);
+            cv.fill_rect(0, 0, pw, ph, pal.bg, 253);
+            cv.fill_rect(0, 0, pw, sc(6, scale).max(5), pal.accent2, 255);
+            cv.draw_aa_circle_fill(pw as f32 - sc(18, scale) as f32, ph as f32 - sc(16, scale) as f32, sc(7, scale) as f32, pal.accent3, 185);
+            cv.draw_aa_circle_fill(pw as f32 - sc(32, scale) as f32, ph as f32 - sc(12, scale) as f32, sc(4, scale) as f32, pal.accent, 195);
+            cv.stroke_rounded_rect(0, 0, pw, ph, 0.0, bw.max(2.6), Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+        } else if pal.lofi {
+            let rad = sc(16, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            cv.draw_lofi_rain(pal.accent2);
+            cv.draw_aa_circle_fill(w as f32 - sc(28, scale) as f32, sc(26, scale) as f32, sc(18, scale) as f32, pal.accent, 22);
+            cv.draw_aa_circle_fill(w as f32 - sc(28, scale) as f32, sc(26, scale) as f32, 2.6 * scale, pal.accent, 115);
+            cv.fill_rect(sc(16, scale), 2, w - sc(16, scale), 4, pal.accent, 190);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.2), pal.border, pal.accent2, 200);
+        } else if pal.nordic {
+            let rad = sc(14, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 244, false);
+            cv.fill_rect(sc(18, scale), 2, sc(68, scale), 4, pal.accent, 235);
+            cv.draw_diamond(w as f32 - sc(18, scale) as f32, sc(18, scale) as f32, sc(3, scale) as f32, pal.accent2, 210);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.1), pal.border, pal.accent3, 195);
         } else if pal.retro {
             let rad = sc(6, scale) as f32;
             cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 246);
@@ -2820,11 +3111,12 @@ impl WidgetShared {
                 Rgb::new(82, 52, 24),
                 200,
             );
-            cv.draw_scanlines(sc(4, scale).max(3), Rgb::new(34, 24, 14), 130);
+            cv.draw_scanlines(sc(4, scale).max(3), Rgb::new(34, 24, 14), 95);
         } else {
             // Obsidian
             let rad = sc(16, scale) as f32;
             cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 242);
+            cv.fill_rect(sc(18, scale), 2, w - sc(18, scale), 3, Rgb::new(255, 255, 255), 22);
             cv.stroke_rounded_rect(0, 0, w, h, rad, bw, border, border, 220);
         }
     }
@@ -2837,8 +3129,9 @@ impl WidgetShared {
         let pad = sc(18, scale);
         self.paint_layered_backdrop(cv, &pal, scale);
 
+        let khmer = self.cfg.khmer_numerals;
         let (time_s, hh, mm, date_s, day_name, sec) =
-            format_clock_full(self.cfg.clock_24h, self.cfg.clock_show_seconds);
+            format_clock_full(self.cfg.clock_24h, self.cfg.clock_show_seconds, khmer);
         let _ = self.ensure_fonts(WidgetKind::Clock);
         let fonts = self.font_slots[WidgetKind::Clock.idx()].as_ref().unwrap();
         let f = &fonts.fonts;
@@ -3217,7 +3510,7 @@ impl WidgetShared {
                 let badge_r = sc(96, scale);
                 cv.fill_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale), pal.accent, 255);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "NOW!!" }, mk_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.badge, &format!("{:02}s", sec), mk_rect(pw - sc(64, scale), sc(12, scale), pw - sc(14, scale), sc(30, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(pw - sc(64, scale), sc(12, scale), pw - sc(14, scale), sc(30, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(18, scale), sc(28, scale), pw - sc(14, scale), sc(82, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.fill_rect(sc(16, scale), sc(85, scale), pw - sc(14, scale), sc(87, scale), Rgb::new(16, 16, 20), 235);
                 cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  /  {date_s}"), mk_rect(sc(18, scale), sc(89, scale), pw - sc(14, scale), h - sc(12, scale)), pal.text_sec, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
@@ -3228,12 +3521,12 @@ impl WidgetShared {
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "UNIT-01" }, mk_rect(pad, sc(11, scale), pad + sc(62, scale), sc(25, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.draw_alpha_text(sdc, f.badge, "ACTIVE // SYNC", mk_rect(pad + sc(70, scale), sc(11, scale), div_x - sc(4, scale), sc(25, scale)), pal.accent2, 240, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.draw_alpha_text(sdc, f.time_lg, &format!("{hh}:{mm}"), mk_rect(pad, sc(29, scale), div_x - sc(6, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.badge, &format!("{}  ·  {date_s}", &day_name[..day_name.len().min(3)]), mk_rect(pad, sc(78, scale), div_x - sc(6, scale), h - sc(16, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{}  ·  {date_s}", short_day(day_name, khmer)), mk_rect(pad, sc(78, scale), div_x - sc(6, scale), h - sc(16, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
 
                 cv.fill_rect(div_x, sc(14, scale), div_x + 1, h - sc(18, scale), pal.border, 150);
                 let rx = div_x + sc(8, scale);
                 cv.draw_alpha_text(sdc, f.badge, "SEC", mk_rect(rx, sc(18, scale), w - pad, sc(32, scale)), pal.text_muted, 230, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.time_md, &format!("{:02}", sec), mk_rect(rx, sc(30, scale), w - pad, sc(62, scale)), pal.accent2, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.time_md, &fmt_num(format!("{:02}", sec), khmer), mk_rect(rx, sc(30, scale), w - pad, sc(62, scale)), pal.accent2, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
                 cv.draw_segmented_bar(rx, sc(68, scale), w - pad, sc(76, scale), sec as f32 / 59.0, pal.accent, pal.track, 8);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(rx, sc(80, scale), w - pad, sc(96, scale)), pal.accent3, 240, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
             } else if pal.ghibli {
@@ -3248,6 +3541,35 @@ impl WidgetShared {
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG WIDGET" } else { "CITY POP // 時刻" }, mk_rect(pad, sc(12, scale), w - pad, sc(28, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
                 cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - sc(74, scale), sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
                 cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(74, scale), w - pad, sc(94, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+            } else if pal.summer {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "SUMMER // COAST" }, mk_rect(pad, sc(12, scale), w - sc(68, scale), sc(28, scale)), pal.accent3, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - sc(58, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), w - pad, h - sc(16, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
+            } else if pal.minecraft {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "[DRAG]" } else { "DAY // OVERWORLD" }, mk_rect(pad, sc(18, scale), w - pad, sc(32, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad, sc(32, scale), w - pad, sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name} · {date_s}"), mk_rect(pad, sc(76, scale), w - pad, sc(94, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_segmented_bar(pad, h - sc(17, scale), w - pad, h - sc(10, scale), sec as f32 / 59.0, pal.accent, pal.track, 18);
+            } else if pal.y2k {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "CHROME // Y2K" }, mk_rect(pad, sc(12, scale), w - sc(58, scale), sc(28, scale)), pal.accent2, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - sc(46, scale), sc(80, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(80, scale), w - pad, h - sc(14, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+            } else if pal.pop {
+                let pw = w - sc(5, scale).max(4);
+                cv.fill_rect(sc(14, scale), sc(14, scale), sc(118, scale), sc(32, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "POP TIME!" }, mk_rect(sc(14, scale), sc(14, scale), sc(118, scale), sc(32, scale)), Rgb::new(255, 255, 255), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(pw - sc(64, scale), sc(14, scale), pw - sc(14, scale), sc(32, scale)), pal.accent2, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(16, scale), sc(34, scale), pw - sc(16, scale), sc(86, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(sc(16, scale), sc(90, scale), pw - sc(16, scale), sc(92, scale), pal.border, 255);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(sc(16, scale), sc(94, scale), pw - sc(16, scale), h - sc(12, scale)), pal.text_sec, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+            } else if pal.lofi {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "LATE NIGHT · LO-FI" }, mk_rect(pad, sc(12, scale), w - sc(54, scale), sc(26, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - pad, sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), w - pad, h - sc(14, scale)), pal.accent2, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+            } else if pal.nordic {
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { day_name }, mk_rect(pad, sc(14, scale), w - pad, sc(28, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - pad, sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, &date_s, mk_rect(pad, sc(78, scale), w - pad, h - sc(14, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
             } else if pal.retro {
                 // Retro amber CRT clock: inner phosphor screen well + centered > HH:MM:SS + corner rivets
                 let scr_l = sc(14, scale);
@@ -3281,7 +3603,7 @@ impl WidgetShared {
                 let mono_t = if self.cfg.clock_show_seconds {
                     format!(">{time_s}")
                 } else {
-                    format!(">{hh}:{mm}:{sec:02}")
+                    format!(">{hh}:{mm}:{}", fmt_num(format!("{:02}", sec), khmer))
                 };
                 cv.draw_alpha_text(
                     sdc,
@@ -3297,7 +3619,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
-                    &format!("{}  {date_s}", &day_name[..day_name.len().min(3)]),
+                    &format!("{}  {date_s}", short_day(day_name, khmer)),
                     mk_rect(scr_l, scr_b + sc(4, scale), scr_r, h - sc(8, scale)),
                     pal.text_sec,
                     230,
@@ -3378,6 +3700,7 @@ impl WidgetShared {
         let ram = self.ram_pct;
         let ram_used = self.ram_used_gb;
         let ram_total = self.ram_total_gb;
+        let khmer = self.cfg.khmer_numerals;
         let drives = self.drives.clone();
         self.paint_layered_backdrop(cv, &pal, scale);
 
@@ -3404,7 +3727,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.time_md,
-                    &format!("{cpu}%"),
+                    &fmt_num(format!("{cpu}%"), khmer),
                     mk_rect(0, sc(32, scale), mid, sc(68, scale)),
                     pal.text,
                     255,
@@ -3434,7 +3757,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.time_md,
-                    &format!("{ram}%"),
+                    &fmt_num(format!("{ram}%"), khmer),
                     mk_rect(mid, sc(32, scale), w, sc(68, scale)),
                     pal.text,
                     255,
@@ -3458,7 +3781,10 @@ impl WidgetShared {
                         let cl = if col == 0 { sc(24, scale) } else { mid + sc(12, scale) };
                         let cr = if col == 0 { mid - sc(12, scale) } else { w - sc(24, scale) };
                         let ry = sc(102, scale) + row as i32 * sc(24, scale);
-                        let label = format!("{}: {} FREE", d.letter, format_gb_short(d.free_gb));
+                        let label = fmt_num(
+                            format!("{}: {} FREE", d.letter, format_gb_short(d.free_gb)),
+                            khmer,
+                        );
                         cv.draw_alpha_text(
                             sdc,
                             f.badge,
@@ -3494,10 +3820,10 @@ impl WidgetShared {
                     true,
                 );
                 let mut rows: Vec<(String, String, f32, Rgb)> = vec![
-                    ("CPU".to_string(), format!("{cpu}%"), cpu as f32 / 100.0, pal.accent),
+                    ("CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), cpu as f32 / 100.0, pal.accent),
                     (
                         "RAM".to_string(),
-                        format!("{ram_used:.1}/{ram_total:.0}G"),
+                        fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer),
                         ram as f32 / 100.0,
                         pal.accent2,
                     ),
@@ -3505,7 +3831,7 @@ impl WidgetShared {
                 for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
                     rows.push((
                         format!("{}:", d.letter),
-                        format!("{}  ({}%)", format_drive_size(d.used_gb, d.total_gb), d.pct),
+                        fmt_num(format!("{}  ({}%)", format_drive_size(d.used_gb, d.total_gb), d.pct), khmer),
                         d.pct as f32 / 100.0,
                         if d.pct >= 88 { Rgb::new(251, 146, 60) } else { pal.accent3 },
                     ));
@@ -3811,25 +4137,96 @@ impl WidgetShared {
                 return;
             }
 
-            if pal.vapor {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "SYS // VAPORWAVE" }, mk_rect(pad, sc(11, scale), w - pad, sc(25, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+            if pal.vapor || pal.summer || pal.minecraft || pal.y2k || pal.pop || pal.lofi || pal.nordic {
+                let is_light = pal.is_light();
+                let pw = if pal.pop { w - sc(5, scale).max(4) } else { w };
+                let top_y = if pal.minecraft { sc(18, scale) } else { sc(11, scale) };
+                let hdr = if self.cfg.edit_mode {
+                    "DRAG"
+                } else if pal.vapor {
+                    "SYS // VAPORWAVE"
+                } else if pal.summer {
+                    "SYS // COAST"
+                } else if pal.minecraft {
+                    "STATUS // CRAFT"
+                } else if pal.y2k {
+                    "SYS // CHROME"
+                } else if pal.pop {
+                    "STATS!!"
+                } else if pal.lofi {
+                    "NIGHT MONITOR"
+                } else {
+                    "SYSTEM"
+                };
+                cv.draw_alpha_text(
+                    sdc,
+                    f.badge,
+                    hdr,
+                    mk_rect(pad, top_y, pw - pad, top_y + sc(14, scale)),
+                    if pal.pop { pal.accent } else if pal.vapor || pal.y2k { pal.accent2 } else { pal.accent },
+                    248,
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                    if pal.nordic { sc(2, scale) } else { sc(1, scale) },
+                    false,
+                );
                 let mut rows: Vec<(String, String, u32)> = vec![
-                    ("CPU".to_string(), format!("{cpu}%"), cpu),
-                    ("RAM".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram),
+                    ("CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), cpu),
+                    ("RAM".to_string(), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram),
                 ];
                 for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                    rows.push((format!("{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct));
+                    rows.push((
+                        format!("{}:", d.letter),
+                        fmt_num(format_drive_size(d.used_gb, d.total_gb), khmer),
+                        d.pct,
+                    ));
                 }
-                let mut y = sc(34, scale);
-                for (lbl, val, pct) in rows {
-                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(pad, y, pad + sc(52, scale), y + sc(13, scale)), pal.text, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
-                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(pad + sc(52, scale), y, w - pad, y + sc(13, scale)), pal.accent3, 250, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
-                    cv.fill_rounded_rect(pad, y + sc(15, scale), w - pad, y + sc(21, scale), 3.0, pal.track, 195);
-                    let fw = ((w - pad * 2) as f32 * pct as f32 / 100.0) as i32;
-                    if fw > 2 {
-                        cv.fill_rounded_rect_grad(pad, y + sc(15, scale), pad + fw, y + sc(21, scale), 3.0, pal.accent, pal.accent2, 250, true);
+                let mut y = top_y + sc(22, scale);
+                let step = if pal.pop { sc(29, scale) } else if pal.minecraft { sc(28, scale) } else { sc(26, scale) };
+                for (i, (lbl, val, pct)) in rows.into_iter().enumerate() {
+                    let row_col = match i {
+                        0 => pal.accent,
+                        1 => pal.accent2,
+                        _ => if pct >= 88 { pal.accent } else { pal.accent3 },
+                    };
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &lbl,
+                        mk_rect(pad, y, pad + sc(52, scale), y + sc(13, scale)),
+                        pal.text,
+                        250,
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        sc(1, scale),
+                        !is_light,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        &val,
+                        mk_rect(pad + sc(52, scale), y, pw - pad, y + sc(13, scale)),
+                        if is_light { pal.text_sec } else { pal.accent3 },
+                        250,
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        !is_light,
+                    );
+                    if pal.segmented {
+                        cv.draw_segmented_bar(pad, y + sc(15, scale), pw - pad, y + sc(22, scale), pct as f32 / 100.0, row_col, pal.track, 16);
+                    } else if pal.pop {
+                        cv.fill_rect(pad, y + sc(15, scale), pw - pad, y + sc(23, scale), pal.track, 255);
+                        let fw = ((pw - pad * 2) as f32 * pct as f32 / 100.0) as i32;
+                        if fw > 2 {
+                            cv.fill_rect(pad, y + sc(15, scale), pad + fw, y + sc(23, scale), row_col, 255);
+                        }
+                        cv.stroke_rounded_rect(pad, y + sc(15, scale), pw - pad, y + sc(23, scale), 0.0, 1.5, pal.border, pal.border, 255);
+                    } else {
+                        cv.fill_rounded_rect(pad, y + sc(15, scale), pw - pad, y + sc(21, scale), 3.0, pal.track, 195);
+                        let fw = ((pw - pad * 2) as f32 * pct as f32 / 100.0) as i32;
+                        if fw > 2 {
+                            cv.fill_rounded_rect_grad(pad, y + sc(15, scale), pad + fw, y + sc(21, scale), 3.0, pal.accent, pal.accent2, 250, true);
+                        }
                     }
-                    y += sc(28, scale);
+                    y += step;
                 }
                 return;
             }
@@ -4008,7 +4405,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.body,
-                &format!("{cpu}%"),
+                &fmt_num(format!("{cpu}%"), khmer),
                 mk_rect(left_cx - d_ring / 2, cy - sc(10, scale), left_cx + d_ring / 2, cy + sc(10, scale)),
                 pal.text,
                 255,
@@ -4032,7 +4429,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.body,
-                &format!("{ram}%"),
+                &fmt_num(format!("{ram}%"), khmer),
                 mk_rect(right_cx - d_ring / 2, cy - sc(10, scale), right_cx + d_ring / 2, cy + sc(10, scale)),
                 pal.text,
                 255,
@@ -4043,7 +4440,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.badge,
-                &format!("RAM {ram_used:.0}/{ram_total:.0}G"),
+                &fmt_num(format!("RAM {ram_used:.0}/{ram_total:.0}G"), khmer),
                 mk_rect(right_cx - sc(56, scale), cy + d_ring / 2 + sc(2, scale), right_cx + sc(56, scale), cy + d_ring / 2 + sc(18, scale)),
                 pal.text_sec,
                 240,
@@ -4071,7 +4468,7 @@ impl WidgetShared {
                     cv.draw_alpha_text(
                         sdc,
                         f.badge,
-                        &format!("{}  ·  {} free", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)),
+                        &fmt_num(format!("{}  ·  {} free", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), khmer),
                         mk_rect(pad + sc(28, scale), dy, w - pad, dy + sc(13, scale)),
                         pal.text_sec,
                         230,
@@ -4126,7 +4523,10 @@ impl WidgetShared {
         };
         let prog = progress_fraction(snap.position_secs, snap.duration_secs);
         let time_txt = if snap.has_session && snap.duration_secs > 0 {
-            format!("{} / {}", format_mm_ss(snap.position_secs), format_mm_ss(snap.duration_secs))
+            fmt_num(
+                format!("{} / {}", format_mm_ss(snap.position_secs), format_mm_ss(snap.duration_secs)),
+                self.cfg.khmer_numerals,
+            )
         } else if snap.has_session {
             snap.source_app.clone()
         } else {
@@ -4536,10 +4936,10 @@ impl WidgetShared {
                 return;
             }
 
-            if pal.manga {
+            if pal.manga || pal.pop {
                 let pw = w - sc(5, scale).max(4);
                 cv.fill_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale), pal.accent, 255);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "BGM!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else if pal.pop { "PLAY!" } else { "BGM!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
                 cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(pw - sc(108, scale), sc(10, scale), pw - sc(14, scale), sc(28, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
 
                 let ctrl_w = sc(104, scale);
@@ -5052,7 +5452,7 @@ impl WidgetShared {
             * 60;
         let rem = self.pomo.remaining_secs.min(total_secs);
         let done_frac = 1.0 - (rem as f32 / total_secs as f32);
-        let time_s = format_mm_ss(rem);
+        let time_s = fmt_num(format_mm_ss(rem), self.cfg.khmer_numerals);
         let mode_lbl = self.pomo.done_banner.unwrap_or(if is_break { "BREAK" } else { "FOCUS" });
         let start_lbl = if self.pomo.running { "Pause" } else { "Start" };
         let on_accent = if accent.luminance() > 145.0 {
@@ -5269,7 +5669,7 @@ impl WidgetShared {
                 return;
             }
 
-            if pal.manga {
+            if pal.manga || pal.pop {
                 let pw = w - sc(5, scale).max(4);
                 cv.fill_rect(sc(14, scale), sc(12, scale), sc(126, scale), sc(30, scale), accent, 255);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { mode_lbl }, mk_rect(sc(14, scale), sc(12, scale), sc(126, scale), sc(30, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
@@ -5423,6 +5823,7 @@ impl WidgetShared {
         let f = &self.font_slots[WidgetKind::Network.idx()].as_ref().unwrap().fonts;
         let sdc = self.scratch_dc;
 
+        let khmer = self.cfg.khmer_numerals;
         let tag = if self.cfg.edit_mode {
             "NET · DRAG"
         } else {
@@ -5432,6 +5833,12 @@ impl WidgetShared {
                 WidgetStyle::Mecha => "COMMS_LINK",
                 WidgetStyle::Sakura => "通信 // NET",
                 WidgetStyle::Manga => "NET!!",
+                WidgetStyle::Pop => "SPEED!!",
+                WidgetStyle::Summer => "NET // COAST",
+                WidgetStyle::Minecraft => "PING // NET",
+                WidgetStyle::Y2K => "LINK // Y2K",
+                WidgetStyle::LoFi => "NET · FLOW",
+                WidgetStyle::Nordic => "NETWORK",
                 WidgetStyle::Ghibli => "NETWORK",
                 WidgetStyle::Vapor => "DATA // STREAM",
                 _ => "NETWORK",
@@ -5439,14 +5846,14 @@ impl WidgetShared {
         };
 
         unsafe {
-            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+            let pw = if pal.is_light() { w - sc(5, scale).max(4) } else { w };
             let txt_shadow = pal.frameless || pal.vapor;
             cv.draw_alpha_text(
                 sdc,
                 f.badge,
                 tag,
                 mk_rect(pad, sc(9, scale), pw - sc(90, scale), sc(24, scale)),
-                if pal.manga || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura {
+                if pal.is_light() || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura || pal.summer || pal.y2k || pal.minecraft {
                     pal.accent
                 } else {
                     pal.text_muted
@@ -5474,7 +5881,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.num_sm,
-                &format!("↓ {}", format_rate_compact(snap.down_bps)),
+                &fmt_num(format!("↓ {}", format_rate_compact(snap.down_bps)), khmer),
                 mk_rect(pad, sc(26, scale), mid - sc(4, scale), sc(50, scale)),
                 pal.accent2,
                 255,
@@ -5485,7 +5892,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.num_sm,
-                &format!("↑ {}", format_rate_compact(snap.up_bps)),
+                &fmt_num(format!("↑ {}", format_rate_compact(snap.up_bps)), khmer),
                 mk_rect(mid + sc(4, scale), sc(26, scale), pw - pad, sc(50, scale)),
                 pal.accent,
                 255,
@@ -5506,9 +5913,9 @@ impl WidgetShared {
                     gt,
                     gr,
                     gb,
-                    if pal.manga || pal.chamfer { 0.0 } else { 4.0 },
-                    if pal.manga { Rgb::new(236, 230, 218) } else { Rgb::new(8, 12, 18) },
-                    if pal.manga { 235 } else { 150 },
+                    if pal.is_light() || pal.chamfer || pal.minecraft { 0.0 } else { 4.0 },
+                    if pal.is_light() { Rgb::new(236, 230, 218) } else { Rgb::new(8, 12, 18) },
+                    if pal.is_light() { 235 } else { 150 },
                 );
             } else {
                 cv.fill_rect(gl, gb - 1, gr, gb, pal.track, 90);
@@ -5562,6 +5969,7 @@ impl WidgetShared {
         let f = &self.font_slots[WidgetKind::Gpu.idx()].as_ref().unwrap().fonts;
         let sdc = self.scratch_dc;
 
+        let khmer = self.cfg.khmer_numerals;
         let tag = if self.cfg.edit_mode {
             "GPU · DRAG"
         } else {
@@ -5571,19 +5979,23 @@ impl WidgetShared {
                 WidgetStyle::Mecha => "CORE_GPU",
                 WidgetStyle::Sakura => "描写 // GPU",
                 WidgetStyle::Manga => "GPU!!",
+                WidgetStyle::Pop => "FPS!!",
+                WidgetStyle::Minecraft => "RENDER // GPU",
+                WidgetStyle::Summer => "GPU // SUN",
+                WidgetStyle::Y2K => "GFX // Y2K",
                 _ => "GPU & VRAM",
             }
         };
 
         unsafe {
-            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
+            let pw = if pal.is_light() { w - sc(5, scale).max(4) } else { w };
             let txt_shadow = pal.frameless || pal.vapor;
             cv.draw_alpha_text(
                 sdc,
                 f.badge,
                 tag,
                 mk_rect(pad, sc(9, scale), pw - sc(74, scale), sc(24, scale)),
-                if pal.manga || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura {
+                if pal.is_light() || pal.mecha || pal.chamfer || pal.neon || pal.vapor || pal.sakura || pal.summer || pal.y2k || pal.minecraft {
                     pal.accent
                 } else {
                     pal.text_muted
@@ -5598,7 +6010,7 @@ impl WidgetShared {
                     Rgb::new(248, 113, 113)
                 } else if temp >= 70 {
                     Rgb::new(251, 191, 36)
-                } else if pal.manga {
+                } else if pal.is_light() {
                     Rgb::new(22, 128, 60)
                 } else {
                     pal.done
@@ -5610,15 +6022,15 @@ impl WidgetShared {
                         tr.top,
                         tr.right,
                         tr.bottom,
-                        if pal.manga || pal.chamfer || pal.mecha { 2.0 } else { 6.0 },
-                        if pal.manga { pal.bg } else { Rgb::new(10, 14, 20) },
+                        if pal.is_light() || pal.chamfer || pal.mecha || pal.minecraft { 2.0 } else { 6.0 },
+                        if pal.is_light() { pal.bg } else { Rgb::new(10, 14, 20) },
                         215,
                     );
                 }
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
-                    &format!("{temp}°C"),
+                    &fmt_num(format!("{temp}°C"), khmer),
                     tr,
                     t_col,
                     255,
@@ -5646,7 +6058,7 @@ impl WidgetShared {
             cv.draw_alpha_text(
                 sdc,
                 f.num_sm,
-                &format!("{}%", snap.load_pct),
+                &fmt_num(format!("{}%", snap.load_pct), khmer),
                 mk_rect(ring_cx - sc(32, scale), ring_cy - sc(13, scale), ring_cx + sc(32, scale), ring_cy + sc(9, scale)),
                 pal.text,
                 255,
@@ -5680,7 +6092,7 @@ impl WidgetShared {
                 txt_shadow,
             );
             let vram_label = if snap.vram_total_gb > 0.0 {
-                format!("{:.1}/{:.1} GB  ({}%)", snap.vram_used_gb, snap.vram_total_gb, snap.vram_pct)
+                fmt_num(format!("{:.1}/{:.1} GB  ({}%)", snap.vram_used_gb, snap.vram_total_gb, snap.vram_pct), khmer)
             } else {
                 "VRAM N/A".to_string()
             };
@@ -5716,7 +6128,7 @@ impl WidgetShared {
                 if fw > 2 {
                     cv.fill_rounded_rect_grad(rx, bt, rx + fw, bb, 3.0, pal.accent2, pal.accent, 250, true);
                 }
-                if pal.manga {
+                if pal.is_light() {
                     cv.stroke_rounded_rect(rx, bt, pw - pad, bb, 0.0, 1.3, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
                 }
             }
@@ -6029,7 +6441,7 @@ impl WidgetShared {
 
             if pal.chamfer {
                 draw_chamfer_frame(hdc, w, h, sc(14, scale), pal.bg.to_colorref(), border.to_colorref(), bw);
-            } else if pal.manga {
+            } else if pal.is_light() {
                 draw_rounded_box(hdc, mk_rect(0, 0, w, h), 0, pal.bg.to_colorref(), border.to_colorref(), bw.max(3));
                 let stripe = CreateSolidBrush(pal.accent.to_colorref());
                 let _ = FillRect(hdc, &mk_rect(0, 0, sc(6, scale).max(5), h), stripe);
@@ -7662,6 +8074,12 @@ fn paint_visualizer_contents(
                         WidgetStyle::Mecha => "EQ // SIGNAL",
                         WidgetStyle::Ghibli => "RESONANCE",
                         WidgetStyle::Vapor => "WAVEFORM",
+                        WidgetStyle::Summer => "COAST // WAVE",
+                        WidgetStyle::Minecraft => "NOTE BLOCK",
+                        WidgetStyle::Y2K => "SYNTH // Y2K",
+                        WidgetStyle::Pop => "BEAT!!",
+                        WidgetStyle::LoFi => "LO-FI // EQ",
+                        WidgetStyle::Nordic => "AUDIO",
                         _ => "AUDIO",
                     }
                 };
@@ -8093,28 +8511,31 @@ mod tests {
     }
 
     #[test]
-    fn all_twelve_skins_use_distinct_font_and_size_identity() {
-        let styles = [
-            WidgetStyle::Obsidian,
-            WidgetStyle::Mond,
-            WidgetStyle::Robik,
-            WidgetStyle::Minimal,
-            WidgetStyle::Cyber,
-            WidgetStyle::Retro,
-            WidgetStyle::Neon,
-            WidgetStyle::Sakura,
-            WidgetStyle::Manga,
-            WidgetStyle::Mecha,
-            WidgetStyle::Ghibli,
-            WidgetStyle::Vapor,
-        ];
+    fn all_eighteen_skins_use_distinct_font_and_size_identity() {
         let mut faces = std::collections::HashSet::new();
         let mut sizes = std::collections::HashSet::new();
-        for s in styles {
+        for &s in WidgetStyle::ALL {
             faces.insert(font_face_for(s));
             sizes.insert(base_size(WidgetKind::Clock, s));
         }
-        assert_eq!(faces.len(), 12, "expected 12 distinct display font faces");
-        assert_eq!(sizes.len(), 12, "expected 12 distinct clock base sizes");
+        assert_eq!(WidgetStyle::ALL.len(), 18, "expected 18 skins");
+        assert_eq!(faces.len(), 18, "expected 18 distinct display font faces");
+        assert_eq!(sizes.len(), 18, "expected 18 distinct clock base sizes");
+    }
+
+    #[test]
+    fn khmer_digit_conversion_and_detection() {
+        assert_eq!(to_khmer_digits("0123456789"), "០១២៣៤៥៦៧៨៩");
+        assert_eq!(to_khmer_digits("13:05 · 48%"), "១៣:០៥ · ៤៨%");
+        assert_eq!(fmt_num("42%".to_string(), false), "42%");
+        assert_eq!(fmt_num("42%".to_string(), true), "៤២%");
+        assert!(contains_khmer("ថ្ងៃចន្ទ"));
+        assert!(contains_khmer("១២:៣៤"));
+        assert!(!contains_khmer("MONDAY 12:34"));
+        assert!(is_khmer_face("Leelawadee UI"));
+        assert!(is_khmer_face("MoolBoran"));
+        assert!(!is_khmer_face("Bahnschrift"));
+        assert_eq!(short_day("ថ្ងៃចន្ទ", true), "ថ្ងៃចន្ទ");
+        assert_eq!(short_day("MONDAY", false), "MON");
     }
 }

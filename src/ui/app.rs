@@ -1388,21 +1388,9 @@ impl OxideWallApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Skin style").color(TEXT_PRIMARY).strong());
                         ui.add_space(6.0);
-                        for (style, label) in [
-                            (WidgetStyle::Obsidian, "Obsidian"),
-                            (WidgetStyle::Mond, "Mond"),
-                            (WidgetStyle::Robik, "Robik"),
-                            (WidgetStyle::Minimal, "Minimal"),
-                            (WidgetStyle::Cyber, "Cyber HUD"),
-                            (WidgetStyle::Retro, "Retro CRT"),
-                            (WidgetStyle::Neon, "Neon"),
-                            (WidgetStyle::Sakura, "Sakura"),
-                            (WidgetStyle::Manga, "Manga"),
-                            (WidgetStyle::Mecha, "Mecha"),
-                            (WidgetStyle::Ghibli, "Ghibli"),
-                            (WidgetStyle::Vapor, "Vapor"),
-                        ] {
-                            if chip(ui, self.config.widgets.style == style, label).clicked() {
+                        for &style in WidgetStyle::ALL {
+                            if chip(ui, self.config.widgets.style == style, style.label()).clicked()
+                            {
                                 self.config.widgets.style = style;
                                 changed = true;
                             }
@@ -1479,6 +1467,53 @@ impl OxideWallApp {
                         ui.add_space(12.0);
                         if ui
                             .checkbox(&mut self.config.widgets.snap_to_grid, "Snap to grid (16px)")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Global font").color(TEXT_SECONDARY).small());
+                        let gfont_lbl = self
+                            .config
+                            .widgets
+                            .global_font
+                            .map(WidgetFont::display_name)
+                            .unwrap_or("Skin default");
+                        egui::ComboBox::from_id_salt("widgets_global_font")
+                            .width(184.0)
+                            .selected_text(gfont_lbl)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.widgets.global_font,
+                                        None,
+                                        "Skin default",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                for &wf in WidgetFont::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.widgets.global_font,
+                                            Some(wf),
+                                            wf.display_name(),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.add_space(12.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.widgets.khmer_numerals,
+                                "Khmer numerals & dates (០-៩)",
+                            )
                             .changed()
                         {
                             changed = true;
@@ -2549,6 +2584,12 @@ impl OxideWallApp {
                             WidgetStyle::Mecha => Color32::from_rgb(255, 118, 20),
                             WidgetStyle::Ghibli => Color32::from_rgb(238, 190, 96),
                             WidgetStyle::Vapor => Color32::from_rgb(255, 110, 199),
+                            WidgetStyle::Summer => Color32::from_rgb(255, 114, 92),
+                            WidgetStyle::Minecraft => Color32::from_rgb(128, 255, 32),
+                            WidgetStyle::Y2K => Color32::from_rgb(56, 189, 248),
+                            WidgetStyle::Pop => Color32::from_rgb(255, 46, 147),
+                            WidgetStyle::LoFi => Color32::from_rgb(245, 185, 113),
+                            WidgetStyle::Nordic => Color32::from_rgb(136, 192, 208),
                         }
                     };
                     let is_frameless = self.config.widgets.effective_frameless(
@@ -3940,6 +3981,12 @@ fn widget_style_name(style: WidgetStyle) -> &'static str {
         WidgetStyle::Mecha => "Mecha",
         WidgetStyle::Ghibli => "Ghibli",
         WidgetStyle::Vapor => "Vapor",
+        WidgetStyle::Summer => "Summer",
+        WidgetStyle::Minecraft => "Minecraft",
+        WidgetStyle::Y2K => "Y2K",
+        WidgetStyle::Pop => "Pop Art",
+        WidgetStyle::LoFi => "Lo-Fi",
+        WidgetStyle::Nordic => "Nordic",
     }
 }
 
@@ -4121,6 +4168,12 @@ fn widget_style_combo(
                     WidgetStyle::Mecha,
                     WidgetStyle::Ghibli,
                     WidgetStyle::Vapor,
+                    WidgetStyle::Summer,
+                    WidgetStyle::Minecraft,
+                    WidgetStyle::Y2K,
+                    WidgetStyle::Pop,
+                    WidgetStyle::LoFi,
+                    WidgetStyle::Nordic,
                 ] {
                     if ui
                         .selectable_value(value, Some(st), widget_style_name(st))
@@ -4568,6 +4621,17 @@ fn apply_theme(ctx: &egui::Context) {
             .insert("segoe_ui".to_owned(), egui::FontData::from_owned(segoe));
         if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             fam.insert(0, "segoe_ui".to_owned());
+        }
+    }
+    // Load Windows Khmer fallback font so Khmer numerals and labels render cleanly in egui.
+    if let Ok(khmer) = std::fs::read(r"C:\Windows\Fonts\LeelawUI.ttf")
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\khmerui.ttf"))
+    {
+        fonts
+            .font_data
+            .insert("khmer_ui".to_owned(), egui::FontData::from_owned(khmer));
+        if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            fam.push("khmer_ui".to_owned());
         }
     }
     if let Ok(consola) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
