@@ -27,24 +27,27 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow,
-    UpdateLayeredWindow, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE, HMENU, HTCAPTION, HTCLIENT,
-    HWND_BOTTOM, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST,
-    WM_PAINT, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CallWindowProcW, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetClientRect, GetParent, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW, RegisterClassExW,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    SetWindowTextW, ShowWindow, UpdateLayeredWindow, GWLP_USERDATA, GWLP_WNDPROC, GWL_EXSTYLE,
+    HMENU, HTCAPTION, HTCLIENT, HWND_BOTTOM, LWA_ALPHA, MA_ACTIVATE, MA_NOACTIVATE, MSGFLT_ALLOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::audio::{AudioSpectrum, NUM_SPECTRUM_BARS};
 use crate::config::{
-    Config, DockShortcut, TodoItem, VisualizerColors, VisualizerMode, WidgetFont, WidgetStyle,
-    WidgetsConfig, MAX_NOTE_CHARS, MAX_TODO_ITEMS,
+    dock_label_from_path, Config, DockOrientation, DockShortcut, TodoItem, VisualizerColors,
+    VisualizerMode, WidgetFont, WidgetStyle, WidgetsConfig, MAX_DOCK_ITEMS, MAX_NOTE_CHARS,
+    MAX_TODO_ITEMS,
 };
 use crate::media::{progress_fraction, MediaCommand, MediaSnapshot};
 use crate::telemetry::{
@@ -732,6 +735,7 @@ pub fn preview_size_for_dock(
     style: WidgetStyle,
     vis_mode: VisualizerMode,
     dock_count: usize,
+    dock_orientation: DockOrientation,
 ) -> (i32, i32) {
     let kind = match slot {
         0 => WidgetKind::Clock,
@@ -747,7 +751,7 @@ pub fn preview_size_for_dock(
         10 => WidgetKind::Dock,
         _ => WidgetKind::Photo,
     };
-    base_size_for_state(kind, style, vis_mode, 2, dock_count)
+    base_size_for_state(kind, style, vis_mode, 2, dock_count, dock_orientation)
 }
 
 fn base_size_for_drives(
@@ -800,13 +804,26 @@ fn base_size_for_state(
     vis_mode: VisualizerMode,
     drive_count: usize,
     dock_count: usize,
+    dock_orientation: DockOrientation,
 ) -> (i32, i32) {
     if kind == WidgetKind::Dock {
         let n = dock_count.max(1) as i32;
-        if dock_count == 0 {
-            return (296, 68);
-        }
-        return (28 + n * 68 + (n - 1) * 6, 72);
+        return match dock_orientation {
+            DockOrientation::Horizontal => {
+                if dock_count == 0 {
+                    (296, 68)
+                } else {
+                    (28 + n * 68 + (n - 1) * 6, 72)
+                }
+            }
+            DockOrientation::Vertical => {
+                if dock_count == 0 {
+                    (92, 168)
+                } else {
+                    (82, 24 + n * 62 + (n - 1) * 6)
+                }
+            }
+        };
     }
     base_size_for_drives(kind, style, vis_mode, drive_count)
 }
@@ -7131,7 +7148,8 @@ impl WidgetShared {
         let scale = self.eff_scale_for(WidgetKind::Dock);
         let w = cv.w;
         let h = cv.h;
-        let pad = sc(12, scale);
+        let pad = sc(10, scale);
+        let vertical = self.cfg.dock_orientation == DockOrientation::Vertical;
         let items: Vec<DockShortcut> = self.cfg.dock_items.clone();
         self.dock_hits.clear();
         self.paint_layered_backdrop(cv, &pal, scale);
@@ -7141,33 +7159,66 @@ impl WidgetShared {
         let sdc = self.scratch_dc;
 
         unsafe {
-            let pw = if pal.manga { w - sc(5, scale).max(4) } else { w };
-            let ph = if pal.manga { h - sc(5, scale).max(4) } else { h };
+            let is_light = pal.is_light();
+            let pw = if is_light { w - sc(5, scale).max(4) } else { w };
+            let ph = if is_light { h - sc(5, scale).max(4) } else { h };
+            let top_pad = if pal.vapor {
+                sc(24, scale)
+            } else if pal.minecraft {
+                sc(14, scale)
+            } else {
+                sc(10, scale)
+            };
             if items.is_empty() {
-                cv.draw_alpha_text(
-                    sdc,
-                    f.small,
-                    if self.cfg.edit_mode {
-                        "DOCK · DRAG TO MOVE"
-                    } else {
-                        "Add shortcuts in OxideWall → Widgets"
-                    },
-                    mk_rect(pad, 0, pw - pad, ph),
-                    if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
-                    235,
-                    DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                    0,
-                    pal.frameless,
-                );
+                if vertical {
+                    let cy = (top_pad + ph) / 2;
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        if self.cfg.edit_mode { "DRAG" } else { "DROP" },
+                        mk_rect(pad, cy - sc(18, scale), pw - pad, cy),
+                        if self.cfg.edit_mode { pal.accent } else { pal.text },
+                        240,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        sc(1, scale),
+                        pal.frameless,
+                    );
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.badge,
+                        if self.cfg.edit_mode { "DOCK" } else { "APPS" },
+                        mk_rect(pad, cy, pw - pad, cy + sc(18, scale)),
+                        pal.text_muted,
+                        230,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        sc(1, scale),
+                        pal.frameless,
+                    );
+                } else {
+                    cv.draw_alpha_text(
+                        sdc,
+                        f.small,
+                        if self.cfg.edit_mode {
+                            "DOCK · DRAG TO MOVE"
+                        } else {
+                            "Drop apps or folders here"
+                        },
+                        mk_rect(pad, top_pad / 2, pw - pad, ph),
+                        if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
+                        235,
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
+                        0,
+                        pal.frameless,
+                    );
+                }
                 return;
             }
             let gap = sc(6, scale);
             let n = items.len() as i32;
-            let bw = ((pw - pad * 2 - gap * (n - 1)) / n).max(sc(40, scale));
-            let bt = sc(10, scale);
-            let bb = ph - sc(10, scale);
-            let rad = if pal.chamfer || pal.mecha || pal.manga {
+            let rad = if pal.chamfer || pal.mecha || is_light || pal.minecraft {
                 0.0
+            } else if pal.y2k {
+                sc(12, scale) as f32
             } else {
                 sc(10, scale) as f32
             };
@@ -7177,12 +7228,28 @@ impl WidgetShared {
                 Rgb::new(250, 252, 255)
             };
 
+            let (bw, bh) = if vertical {
+                let tile_w = (pw - pad * 2).max(sc(42, scale));
+                let avail_h = (ph - top_pad - sc(10, scale)).max(sc(44, scale));
+                let tile_h = ((avail_h - gap * (n - 1)) / n).max(sc(38, scale));
+                (tile_w, tile_h)
+            } else {
+                let tile_w = ((pw - pad * 2 - gap * (n - 1)) / n).max(sc(40, scale));
+                let tile_h = (ph - top_pad - sc(10, scale)).max(sc(38, scale));
+                (tile_w, tile_h)
+            };
+
             for (i, sc_item) in items.into_iter().enumerate() {
-                let bl = pad + i as i32 * (bw + gap);
-                let br = mk_rect(bl, bt, bl + bw, bb);
+                let br = if vertical {
+                    let bt = top_pad + i as i32 * (bh + gap);
+                    mk_rect(pad, bt, pad + bw, bt + bh)
+                } else {
+                    let bl = pad + i as i32 * (bw + gap);
+                    mk_rect(bl, top_pad, bl + bw, top_pad + bh)
+                };
                 let bg_c = if pal.frameless {
                     Rgb::new(16, 20, 28)
-                } else if pal.manga {
+                } else if is_light {
                     Rgb::new(255, 253, 248)
                 } else {
                     pal.surface
@@ -7195,13 +7262,13 @@ impl WidgetShared {
                     br.right,
                     br.bottom,
                     rad,
-                    if pal.manga { 1.8 } else { 1.0 },
-                    if pal.manga { Rgb::new(14, 14, 18) } else { pal.border },
+                    if is_light { 1.8 } else { 1.0 },
+                    if is_light { Rgb::new(14, 14, 18) } else { pal.border },
                     pal.accent,
                     if pal.frameless { 145 } else { 200 },
                 );
 
-                let icon_sz = sc(24, scale).clamp(16, 48);
+                let icon_sz = sc(24, scale).clamp(16, 48).min((bh - sc(22, scale)).max(16));
                 let icon_key = (sc_item.path.clone(), icon_sz);
                 let cached_icon = self
                     .dock_icon_cache
@@ -7210,10 +7277,9 @@ impl WidgetShared {
                     .clone();
                 if let Some(ref icon_img) = cached_icon {
                     let il = (br.left + br.right - icon_sz) / 2;
-                    let it = br.top + sc(6, scale);
+                    let it = br.top + sc(5, scale);
                     cv.blit_pbgra_centered(icon_img, il, it, il + icon_sz, it + icon_sz, 0.0);
                 } else {
-                    // Fallback monogram badge if no shell icon is available
                     let initial = sc_item
                         .label
                         .chars()
@@ -7222,14 +7288,14 @@ impl WidgetShared {
                         .to_uppercase()
                         .to_string();
                     let icon_cx = (br.left + br.right) as f32 * 0.5;
-                    let icon_cy = br.top as f32 + sc(18, scale) as f32;
-                    let icon_r = sc(11, scale) as f32;
+                    let icon_cy = br.top as f32 + sc(17, scale) as f32;
+                    let icon_r = sc(10, scale) as f32;
                     cv.draw_aa_circle_fill(icon_cx, icon_cy, icon_r, pal.accent, 235);
                     cv.draw_alpha_text(
                         sdc,
                         f.badge,
                         &initial,
-                        mk_rect(br.left, br.top + sc(6, scale), br.right, br.top + sc(30, scale)),
+                        mk_rect(br.left, br.top + sc(5, scale), br.right, br.top + sc(29, scale)),
                         on_accent,
                         255,
                         DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -7241,7 +7307,7 @@ impl WidgetShared {
                     sdc,
                     f.badge,
                     &sc_item.label,
-                    mk_rect(br.left + 2, br.bottom - sc(20, scale), br.right - 2, br.bottom - sc(3, scale)),
+                    mk_rect(br.left + 2, br.bottom - sc(19, scale), br.right - 2, br.bottom - sc(2, scale)),
                     pal.text,
                     250,
                     DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
@@ -7380,6 +7446,7 @@ impl WidgetShared {
             self.cfg.visualizer_mode,
             self.drives.len(),
             self.cfg.dock_items.len(),
+            self.cfg.dock_orientation,
         );
         let w = sc(bw, scale);
         let h = sc(bh, scale);
@@ -8159,6 +8226,50 @@ unsafe extern "system" fn widget_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DROPFILES => {
+            if kind == WidgetKind::Dock {
+                let hdrop = HDROP(wparam.0 as *mut _);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                let mut added = false;
+                for i in 0..count {
+                    if shared.cfg.dock_items.len() >= MAX_DOCK_ITEMS {
+                        break;
+                    }
+                    let needed = DragQueryFileW(hdrop, i, None);
+                    if needed == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; needed as usize + 1];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if written == 0 {
+                        continue;
+                    }
+                    let path_str = String::from_utf16_lossy(&buf[..written as usize]);
+                    let path = std::path::PathBuf::from(path_str.trim());
+                    if path.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let dup = shared.cfg.dock_items.iter().any(|existing| {
+                        existing
+                            .path
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&path.to_string_lossy())
+                    });
+                    if dup {
+                        continue;
+                    }
+                    let label = dock_label_from_path(&path);
+                    shared.cfg.dock_items.push(DockShortcut { label, path });
+                    added = true;
+                }
+                DragFinish(hdrop);
+                if added {
+                    shared.render_layered(WidgetKind::Dock, None);
+                    shared.notify_save();
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             if !shared.cfg.edit_mode {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
@@ -8485,6 +8596,7 @@ impl WidgetManager {
                 cfg.visualizer_mode,
                 shared.drives.len(),
                 cfg.dock_items.len(),
+                cfg.dock_orientation,
             );
             let (ph_w, ph_h) = base_size(WidgetKind::Photo, cfg.effective_style(&cfg.photo));
             let click_through = !cfg.edit_mode;
@@ -8588,6 +8700,9 @@ impl WidgetManager {
                 false,
                 &mut *dock_ctx,
             )?;
+            DragAcceptFiles(shared.dock_hwnd, true);
+            let _ = ChangeWindowMessageFilterEx(shared.dock_hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(shared.dock_hwnd, 0x0049, MSGFLT_ALLOW, None);
             shared.photo_hwnd = create_widget_window(
                 w!("OxideWallPhotoWidget"),
                 cfg.photo.x,
@@ -9528,5 +9643,18 @@ mod tests {
         assert!(!is_khmer_face("Bahnschrift"));
         assert_eq!(short_day("ថ្ងៃចន្ទ", true), "ថ្ងៃចន្ទ");
         assert_eq!(short_day("MONDAY", false), "MON");
+    }
+
+    #[test]
+    fn dock_horizontal_and_vertical_sizes() {
+        let (hw, hh) = preview_size_for_dock(10, WidgetStyle::Obsidian, VisualizerMode::Bars, 4, DockOrientation::Horizontal);
+        let (vw, vh) = preview_size_for_dock(10, WidgetStyle::Obsidian, VisualizerMode::Bars, 4, DockOrientation::Vertical);
+        assert!(hw > hh, "horizontal dock should be wider than tall: {hw}x{hh}");
+        assert!(vh > vw, "vertical dock should be taller than wide: {vw}x{vh}");
+
+        let (ehw, ehh) = preview_size_for_dock(10, WidgetStyle::Obsidian, VisualizerMode::Bars, 0, DockOrientation::Horizontal);
+        let (evw, evh) = preview_size_for_dock(10, WidgetStyle::Obsidian, VisualizerMode::Bars, 0, DockOrientation::Vertical);
+        assert!(ehw > ehh);
+        assert!(evh > evw);
     }
 }

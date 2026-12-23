@@ -18,6 +18,42 @@ pub struct DockShortcut {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum DockOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl DockOrientation {
+    pub fn label(self) -> &'static str {
+        match self {
+            DockOrientation::Horizontal => "Horizontal",
+            DockOrientation::Vertical => "Vertical",
+        }
+    }
+}
+
+/// Derives a clean, short dock shortcut label from an app, `.lnk`, or folder path.
+pub fn dock_label_from_path(path: &Path) -> String {
+    let raw = if path.is_dir() {
+        path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().trim_end_matches(['\\', '/']).to_string())
+    } else {
+        path.file_stem()
+            .or_else(|| path.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "App".to_string()
+    } else {
+        trimmed.chars().take(14).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WidgetFont {
     SegoeUI,
@@ -307,6 +343,7 @@ pub struct WidgetsConfig {
     pub gpu: WidgetPlacement,
     pub dock: WidgetPlacement,
     pub dock_items: Vec<DockShortcut>,
+    pub dock_orientation: DockOrientation,
     pub photo: WidgetPlacement,
     pub photo_path: Option<PathBuf>,
     pub photo_caption: String,
@@ -352,6 +389,7 @@ impl WidgetsConfig {
         let note = std::mem::take(&mut self.note_text);
         let todos = std::mem::take(&mut self.todos);
         let dock_items = std::mem::take(&mut self.dock_items);
+        let dock_orientation = self.dock_orientation;
         let photo_path = self.photo_path.take();
         let photo_caption = std::mem::take(&mut self.photo_caption);
         let global_font = self.global_font;
@@ -361,6 +399,7 @@ impl WidgetsConfig {
         self.note_text = note;
         self.todos = todos;
         self.dock_items = dock_items;
+        self.dock_orientation = dock_orientation;
         self.photo_path = photo_path;
         self.photo_caption = photo_caption;
         self.global_font = global_font;
@@ -622,6 +661,7 @@ impl Default for WidgetsConfig {
                 ..Default::default()
             },
             dock_items: Vec::new(),
+            dock_orientation: DockOrientation::Horizontal,
             photo: WidgetPlacement {
                 enabled: false,
                 x: 1024,
@@ -961,6 +1001,10 @@ pub fn validate_local_video_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 impl Config {
+    pub fn config_path() -> PathBuf {
+        config_path()
+    }
+
     pub fn load() -> Self {
         let path = config_path();
         Self::load_from(&path)
@@ -1439,5 +1483,24 @@ opacity_override = 90
             cfg.widgets.effective_font(&cfg.widgets.clock),
             Some(WidgetFont::MoolBoran)
         );
+    }
+
+    #[test]
+    fn dock_orientation_and_label_from_path() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.widgets.dock_orientation, DockOrientation::Horizontal);
+        cfg.widgets.dock_orientation = DockOrientation::Vertical;
+        let raw = toml::to_string(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&raw).expect("parse");
+        assert_eq!(back.widgets.dock_orientation, DockOrientation::Vertical);
+
+        // Preset preserves dock orientation
+        let preset = builtin_presets().into_iter().next().unwrap();
+        cfg.widgets.apply_preset_preserving_personal(&preset.widgets);
+        assert_eq!(cfg.widgets.dock_orientation, DockOrientation::Vertical);
+
+        assert_eq!(dock_label_from_path(Path::new(r"C:\Apps\Discord.exe")), "Discord");
+        assert_eq!(dock_label_from_path(Path::new(r"C:\Links\Visual Studio Code.lnk")), "Visual Studio ");
+        assert_eq!(dock_label_from_path(Path::new(r"C:\")), "C:");
     }
 }

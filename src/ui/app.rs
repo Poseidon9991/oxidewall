@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, TextureHandle, Vec2};
 
 use crate::config::{
-    builtin_presets, is_supported_wallpaper, is_web_wallpaper, validate_local_wallpaper_path,
-    AppRule, AppRuleAction, Config, DockShortcut, MonitorLayout, ScheduleMode, TaskbarAppearance,
-    TaskbarConfig, TaskbarStyle, TimeSlot, TodoItem,
-    VisualizerColors, VisualizerMode, WidgetFont, WidgetPlacement, WidgetPreset, WidgetStyle,
-    MAX_DOCK_ITEMS,
-    MAX_NOTE_CHARS, MAX_TODO_ITEMS, MAX_WIDGET_PRESETS, SUPPORTED_EXTENSIONS,
+    builtin_presets, dock_label_from_path, is_supported_wallpaper, is_web_wallpaper,
+    validate_local_wallpaper_path, AppRule, AppRuleAction, Config, DockOrientation, DockShortcut,
+    MonitorLayout, ScheduleMode, TaskbarAppearance, TaskbarConfig, TaskbarStyle, TimeSlot,
+    TodoItem, VisualizerColors, VisualizerMode, WidgetFont, WidgetPlacement, WidgetPreset,
+    WidgetStyle, MAX_DOCK_ITEMS, MAX_NOTE_CHARS, MAX_TODO_ITEMS, MAX_WIDGET_PRESETS,
+    SUPPORTED_EXTENSIONS,
 };
 use crate::ipc::{self, IpcCommand, IpcResponse, MonitorStatus};
 use crate::optimizer;
@@ -113,6 +113,7 @@ pub struct OxideWallApp {
     res_rx: mpsc::Receiver<(PathBuf, Option<(u32, u32)>)>,
     optimizing: Option<OptimizeState>,
     last_poll: Instant,
+    config_mtime: Option<std::time::SystemTime>,
 }
 
 impl OxideWallApp {
@@ -171,6 +172,9 @@ impl OxideWallApp {
             res_rx,
             optimizing: None,
             last_poll: Instant::now(),
+            config_mtime: std::fs::metadata(Config::config_path())
+                .and_then(|m| m.modified())
+                .ok(),
         };
         app.refresh_status();
         app.queue_thumbnails();
@@ -268,6 +272,18 @@ impl OxideWallApp {
             }
         }
         self.last_poll = Instant::now();
+        // Sync externally updated dock items / widget positions (e.g. desktop drag-and-drop)
+        if self.page == Page::Widgets && self.preview_drag.is_none() {
+            if let Ok(mtime) = std::fs::metadata(Config::config_path()).and_then(|m| m.modified()) {
+                if self.config_mtime != Some(mtime) {
+                    self.config_mtime = Some(mtime);
+                    let disk = Config::load().widgets;
+                    self.config.widgets.dock_items = disk.dock_items;
+                    self.config.widgets.dock.x = disk.dock.x;
+                    self.config.widgets.dock.y = disk.dock.y;
+                }
+            }
+        }
     }
 
     fn restart_service(&mut self) {
@@ -410,9 +426,53 @@ impl OxideWallApp {
             });
             return;
         }
+        self.config_mtime = std::fs::metadata(Config::config_path())
+            .and_then(|m| m.modified())
+            .ok();
         if let Err(e) = ipc::send_command(&IpcCommand::ReloadWidgets) {
             self.notice = Some(Notice {
                 text: e,
+                is_error: true,
+            });
+        }
+    }
+
+    fn add_dock_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut added: Vec<String> = Vec::new();
+        let mut hit_limit = false;
+        for path in paths {
+            if self.config.widgets.dock_items.len() >= MAX_DOCK_ITEMS {
+                hit_limit = true;
+                break;
+            }
+            let dup = self.config.widgets.dock_items.iter().any(|existing| {
+                existing
+                    .path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            });
+            if dup {
+                continue;
+            }
+            let label = dock_label_from_path(&path);
+            added.push(label.clone());
+            self.config.widgets.dock_items.push(DockShortcut { label, path });
+        }
+        if !added.is_empty() {
+            self.config.widgets.dock.enabled = true;
+            self.save_and_reload_widgets(true);
+            let msg = if added.len() == 1 {
+                format!("Added \"{}\" to Shortcut Dock.", added[0])
+            } else {
+                format!("Added {} shortcuts to Shortcut Dock.", added.len())
+            };
+            self.notice = Some(Notice {
+                text: msg,
+                is_error: false,
+            });
+        } else if hit_limit {
+            self.notice = Some(Notice {
+                text: format!("Shortcut Dock is full (max {MAX_DOCK_ITEMS} items)."),
                 is_error: true,
             });
         }
@@ -634,10 +694,109 @@ impl OxideWallApp {
         let lib_count = self.wallpapers.len();
         let wid_count = self.enabled_widget_count();
         let hist_count = self.config.history.len();
+        let compact = ctx.screen_rect().width() < 720.0;
+
+        let nav_items: [(Page, &str, Option<String>, fn(&egui::Painter, egui::Rect, Color32)); 6] = [
+            (Page::Library, "Library", Some(format!("{lib_count}")), icons::paint_grid),
+            (
+                Page::Widgets,
+                "Widgets",
+                if wid_count > 0 { Some(format!("{wid_count}/12")) } else { None },
+                icons::paint_widgets,
+            ),
+            (
+                Page::Taskbar,
+                "Taskbar",
+                if self.config.taskbar.enabled { Some("ON".to_string()) } else { None },
+                icons::paint_taskbar,
+            ),
+            (
+                Page::History,
+                "History",
+                if hist_count > 0 { Some(format!("{hist_count}")) } else { None },
+                icons::paint_history,
+            ),
+            (Page::Schedule, "Schedule", None, icons::paint_schedule),
+            (Page::Settings, "Settings", None, icons::paint_settings),
+        ];
+
+        if compact {
+            egui::SidePanel::left("sidebar_compact")
+                .resizable(false)
+                .exact_width(64.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(BG_HEADER)
+                        .inner_margin(Margin::symmetric(8.0, 12.0))
+                        .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT)),
+                )
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Image::new(&self.brand_tex)
+                                .fit_to_exact_size(Vec2::splat(28.0))
+                                .rounding(Rounding::same(6.0)),
+                        )
+                        .on_hover_text(format!("OxideWall · {status_text}"));
+                        ui.add_space(4.0);
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.0_f32, dot_color);
+
+                        ui.add_space(12.0);
+
+                        for (page, label, badge, icon_fn) in nav_items {
+                            let active = self.page == page;
+                            let tip = match badge {
+                                Some(ref b) => format!("{label} ({b})"),
+                                None => label.to_string(),
+                            };
+                            if sidebar_nav_icon(ui, active, icon_fn).on_hover_text(tip).clicked() {
+                                if page == Page::Widgets && self.page != Page::Widgets {
+                                    self.config.widgets = Config::load().widgets;
+                                }
+                                if page == Page::Taskbar && self.page != Page::Taskbar {
+                                    self.config.taskbar = Config::load().taskbar;
+                                }
+                                self.page = page;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        let mute_tip = if self.muted { "Unmute (M)" } else { "Mute (M)" };
+                        if icon_only_button(ui, self.muted, |p, r, c| {
+                            icons::paint_volume(p, r, self.muted, c);
+                        })
+                        .on_hover_text(mute_tip)
+                        .clicked()
+                        {
+                            self.toggle_mute();
+                        }
+                        ui.add_space(6.0);
+                        let pause_tip = if self.manual_paused { "Resume (Space)" } else { "Pause (Space)" };
+                        if icon_only_button(ui, self.manual_paused, |p, r, c| {
+                            if self.manual_paused {
+                                icons::paint_play(p, r, c);
+                            } else {
+                                icons::paint_pause(p, r, c);
+                            }
+                        })
+                        .on_hover_text(pause_tip)
+                        .clicked()
+                        {
+                            self.toggle_pause();
+                        }
+                    });
+                });
+            return;
+        }
 
         egui::SidePanel::left("sidebar")
-            .resizable(false)
-            .exact_width(204.0)
+            .resizable(true)
+            .default_width(204.0)
+            .width_range(178.0..=260.0)
             .frame(
                 egui::Frame::none()
                     .fill(BG_HEADER)
@@ -673,30 +832,6 @@ impl OxideWallApp {
                 ui.add_space(16.0);
 
                 // Primary navigation rail
-                let nav_items: [(Page, &str, Option<String>, fn(&egui::Painter, egui::Rect, Color32)); 6] = [
-                    (Page::Library, "Library", Some(format!("{lib_count}")), icons::paint_grid),
-                    (
-                        Page::Widgets,
-                        "Widgets",
-                        if wid_count > 0 { Some(format!("{wid_count}/12")) } else { None },
-                        icons::paint_widgets,
-                    ),
-                    (
-                        Page::Taskbar,
-                        "Taskbar",
-                        if self.config.taskbar.enabled { Some("ON".to_string()) } else { None },
-                        icons::paint_taskbar,
-                    ),
-                    (
-                        Page::History,
-                        "History",
-                        if hist_count > 0 { Some(format!("{hist_count}")) } else { None },
-                        icons::paint_history,
-                    ),
-                    (Page::Schedule, "Schedule", None, icons::paint_schedule),
-                    (Page::Settings, "Settings", None, icons::paint_settings),
-                ];
-
                 for (page, label, badge, icon_fn) in nav_items {
                     let active = self.page == page;
                     if sidebar_nav_item(ui, active, label, badge.as_deref(), icon_fn).clicked() {
@@ -896,8 +1031,9 @@ impl OxideWallApp {
             .cloned()
             .collect();
 
-        // Library toolbar
-        ui.horizontal(|ui| {
+        // Library toolbar (responsive wrap)
+        let toolbar_w = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Library")
                     .size(14.0_f32)
@@ -947,9 +1083,10 @@ impl OxideWallApp {
                     }
                 }
 
+                let search_w = (toolbar_w * 0.28).clamp(110.0, 220.0);
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .desired_width(160.0)
+                        .desired_width(search_w)
                         .hint_text("Search wallpapers..."),
                 );
                 if self.focus_search_next {
@@ -1001,7 +1138,7 @@ impl OxideWallApp {
 
             let avail_w = ui.available_width();
             let gap = 12.0_f32;
-            let cols = ((avail_w + gap) / 212.0).floor().clamp(2.0, 5.0) as usize;
+            let cols = ((avail_w + gap) / 206.0).floor().clamp(1.0, 6.0) as usize;
             let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
             let thumb_h = card_w * 9.0 / 16.0;
 
@@ -1143,7 +1280,7 @@ impl OxideWallApp {
         let mut reset_positions = false;
         let mut toggle_edit = false;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("Widgets")
@@ -1200,6 +1337,48 @@ impl OxideWallApp {
         ui.add_space(12.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let wide = ui.available_width() >= 820.0;
+            if wide {
+                ui.columns(2, |cols| {
+                    if self.render_widgets_preview(&mut cols[0]) {
+                        reset_positions = true;
+                        changed = true;
+                    }
+                    let (c, r) = self.render_widgets_presets_and_skin(&mut cols[1]);
+                    changed |= c;
+                    reset_positions |= r;
+                });
+                ui.add_space(10.0);
+                ui.columns(2, |cols| {
+                    changed |= self.render_widgets_display_cards(&mut cols[0]);
+                    changed |= self.render_widgets_interactive_cards(&mut cols[1]);
+                });
+            } else {
+                if self.render_widgets_preview(ui) {
+                    reset_positions = true;
+                    changed = true;
+                }
+                ui.add_space(10.0);
+                let (c, r) = self.render_widgets_presets_and_skin(ui);
+                changed |= c;
+                reset_positions |= r;
+                ui.add_space(10.0);
+                changed |= self.render_widgets_display_cards(ui);
+                ui.add_space(10.0);
+                changed |= self.render_widgets_interactive_cards(ui);
+            }
+        });
+
+        if toggle_edit {
+            self.toggle_widget_edit_mode();
+        } else if changed {
+            self.save_and_reload_widgets(!reset_positions);
+        }
+    }
+
+    fn render_widgets_presets_and_skin(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut changed = false;
+        let mut reset_positions = false;
             // Presets card (Built-in + Saved + Export/Import)
             let mut apply_preset: Option<crate::config::WidgetsConfig> = None;
             let mut delete_preset_idx: Option<usize> = None;
@@ -1369,14 +1548,6 @@ impl OxideWallApp {
 
             ui.add_space(10.0);
 
-            // Interactive 16:9 desktop layout preview
-            if self.render_widgets_preview(ui) {
-                reset_positions = true;
-                changed = true;
-            }
-
-            ui.add_space(10.0);
-
             // Global appearance & Rainmeter-style skin selector
             egui::Frame::none()
                 .fill(BG_SURFACE)
@@ -1520,8 +1691,11 @@ impl OxideWallApp {
                         }
                     });
                 });
+        (changed, reset_positions)
+    }
 
-            ui.add_space(10.0);
+    fn render_widgets_display_cards(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
 
             // Clock widget card
             egui::Frame::none()
@@ -1863,7 +2037,11 @@ impl OxideWallApp {
                     }
                 });
 
-            ui.add_space(10.0);
+        changed
+    }
+
+    fn render_widgets_interactive_cards(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
 
             // Shortcut Dock / App Launcher widget card
             egui::Frame::none()
@@ -1883,6 +2061,20 @@ impl OxideWallApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Layout").color(TEXT_MUTED).small());
+                        for orient in [DockOrientation::Horizontal, DockOrientation::Vertical] {
+                            if chip(
+                                ui,
+                                self.config.widgets.dock_orientation == orient,
+                                orient.label(),
+                            )
+                            .clicked()
+                            {
+                                self.config.widgets.dock_orientation = orient;
+                                changed = true;
+                            }
+                        }
+                        ui.add_space(6.0);
                         if widget_style_combo(
                             ui,
                             "dock_style",
@@ -1900,27 +2092,51 @@ impl OxideWallApp {
                         }
                     });
                     ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(BG_HEADER)
+                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .rounding(Rounding::same(R_CONTROL))
+                        .inner_margin(Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Drag & drop apps (.exe, .lnk) or folders here — or directly onto the desktop Dock.")
+                                        .color(TEXT_SECONDARY)
+                                        .small(),
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
+                        let input_avail = ui.available_width();
+                        let lbl_w = (input_avail * 0.24).clamp(76.0, 110.0);
+                        let path_w = (input_avail * 0.42).clamp(110.0, 220.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dock_label_draft)
-                                .desired_width(92.0)
+                                .desired_width(lbl_w)
                                 .hint_text("Label"),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dock_path_draft)
-                                .desired_width(180.0)
+                                .desired_width(path_w)
                                 .hint_text("App or folder path"),
                         );
-                        if ui.button("Browse...").clicked() {
+                        if ui.button("App...").clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Apps", &["exe", "lnk", "bat", "cmd"])
+                                .add_filter("Apps", &["exe", "lnk", "bat", "cmd", "url"])
                                 .pick_file()
                             {
                                 if self.dock_label_draft.trim().is_empty() {
-                                    self.dock_label_draft = p
-                                        .file_stem()
-                                        .map(|s| s.to_string_lossy().chars().take(12).collect())
-                                        .unwrap_or_default();
+                                    self.dock_label_draft = dock_label_from_path(&p);
+                                }
+                                self.dock_path_draft = p.to_string_lossy().into_owned();
+                            }
+                        }
+                        if ui.button("Folder...").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                if self.dock_label_draft.trim().is_empty() {
+                                    self.dock_label_draft = dock_label_from_path(&p);
                                 }
                                 self.dock_path_draft = p.to_string_lossy().into_owned();
                             }
@@ -1930,10 +2146,16 @@ impl OxideWallApp {
                         {
                             let lbl = self.dock_label_draft.trim().to_string();
                             let raw = self.dock_path_draft.trim().to_string();
-                            if !lbl.is_empty() && !raw.is_empty() {
+                            if !raw.is_empty() {
+                                let p = PathBuf::from(raw);
+                                let final_lbl = if lbl.is_empty() {
+                                    dock_label_from_path(&p)
+                                } else {
+                                    lbl.chars().take(14).collect()
+                                };
                                 self.config.widgets.dock_items.push(DockShortcut {
-                                    label: lbl.chars().take(14).collect(),
-                                    path: PathBuf::from(raw),
+                                    label: final_lbl,
+                                    path: p,
                                 });
                                 self.dock_label_draft.clear();
                                 self.dock_path_draft.clear();
@@ -1961,21 +2183,40 @@ impl OxideWallApp {
                             }
                         }
                     });
+                    let dock_len = self.config.widgets.dock_items.len();
                     let mut remove_dock = None;
+                    let mut move_dock: Option<(usize, usize)> = None;
                     for (i, item) in self.config.widgets.dock_items.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&item.label).color(TEXT_PRIMARY).small());
-                            ui.label(
-                                RichText::new(item.path.to_string_lossy().as_ref())
-                                    .color(TEXT_MUTED)
-                                    .small(),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(item.path.to_string_lossy().as_ref())
+                                        .color(TEXT_MUTED)
+                                        .small(),
+                                )
+                                .truncate(),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
+                                if ui.small_button("×").on_hover_text("Remove").clicked() {
                                     remove_dock = Some(i);
+                                }
+                                if i + 1 < dock_len
+                                    && ui.small_button("▼").on_hover_text("Move down").clicked()
+                                {
+                                    move_dock = Some((i, i + 1));
+                                }
+                                if i > 0
+                                    && ui.small_button("▲").on_hover_text("Move up").clicked()
+                                {
+                                    move_dock = Some((i, i - 1));
                                 }
                             });
                         });
+                    }
+                    if let Some((a, b)) = move_dock {
+                        self.config.widgets.dock_items.swap(a, b);
+                        changed = true;
                     }
                     if let Some(i) = remove_dock {
                         self.config.widgets.dock_items.remove(i);
@@ -2398,13 +2639,7 @@ impl OxideWallApp {
                         changed = true;
                     }
                 });
-        });
-
-        if toggle_edit {
-            self.toggle_widget_edit_mode();
-        } else if changed {
-            self.save_and_reload_widgets(!reset_positions);
-        }
+        changed
     }
 
     fn render_widgets_preview(&mut self, ui: &mut egui::Ui) -> bool {
@@ -2459,8 +2694,8 @@ impl OxideWallApp {
                 });
                 ui.add_space(8.0);
 
-                let avail_w = ui.available_width().max(240.0);
-                let canvas_w = avail_w.min(440.0);
+                let avail_w = ui.available_width().max(220.0);
+                let canvas_w = avail_w.min(680.0);
                 let canvas_h = canvas_w * (9.0 / 16.0);
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(canvas_w, canvas_h),
@@ -2563,6 +2798,7 @@ impl OxideWallApp {
                         st,
                         vis_mode,
                         self.config.widgets.dock_items.len(),
+                        self.config.widgets.dock_orientation,
                     );
                     let w_px = bw as f32 * dpi_scale * sc_pct;
                     let h_px = bh as f32 * dpi_scale * sc_pct;
@@ -2795,9 +3031,14 @@ impl OxideWallApp {
                     .rounding(Rounding::same(R_CARD))
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        let row_w = ui.available_width();
+                        ui.set_width(row_w);
+                        let thumb_size = if row_w < 480.0 {
+                            Vec2::new(68.0, 38.0)
+                        } else {
+                            Vec2::new(96.0, 54.0)
+                        };
                         ui.horizontal(|ui| {
-                            let thumb_size = Vec2::new(96.0, 54.0);
                             let (thumb_rect, thumb_resp) =
                                 ui.allocate_exact_size(thumb_size, egui::Sense::click());
                             if exists {
@@ -2927,6 +3168,7 @@ impl OxideWallApp {
         );
         ui.add_space(12.0);
 
+        egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Frame::none()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
@@ -2934,7 +3176,7 @@ impl OxideWallApp {
             .inner_margin(Margin::same(16.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (mode, label) in [
                         (ScheduleMode::Off, "Off"),
                         (ScheduleMode::Playlist, "Playlist"),
@@ -3177,6 +3419,7 @@ impl OxideWallApp {
                     }
                 }
             });
+        });
 
         if changed {
             self.save_and_reload();
@@ -3186,7 +3429,7 @@ impl OxideWallApp {
     fn render_taskbar_page(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("Taskbar")
@@ -3398,55 +3641,25 @@ impl OxideWallApp {
 
             ui.add_space(10.0);
 
-            // Desktop appearance card
-            egui::Frame::none()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
-                .rounding(Rounding::same(R_CARD))
-                .inner_margin(Margin::same(14.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Desktop appearance")
-                            .color(TEXT_PRIMARY)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new("Style used when no window is maximized on that monitor.")
-                            .color(TEXT_SECONDARY)
-                            .small(),
-                    );
-                    ui.add_space(8.0);
-                    if taskbar_appearance_controls(ui, &mut self.config.taskbar.desktop) {
+            let wide_tb = ui.available_width() >= 760.0;
+            if wide_tb {
+                ui.columns(2, |cols| {
+                    if self.render_taskbar_desktop_card(&mut cols[0]) {
+                        changed = true;
+                    }
+                    if self.render_taskbar_maximized_card(&mut cols[1]) {
                         changed = true;
                     }
                 });
-
-            ui.add_space(10.0);
-
-            // Dynamic maximized rule card
-            egui::Frame::none()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
-                .rounding(Rounding::same(R_CARD))
-                .inner_margin(Margin::same(14.0))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if setting_row_toggle(
-                        ui,
-                        "Switch when a window is maximized",
-                        "Evaluated per monitor so secondary displays on the desktop keep their own style.",
-                        &mut self.config.taskbar.dynamic_maximized,
-                    ) {
-                        changed = true;
-                    }
-                    if self.config.taskbar.dynamic_maximized {
-                        ui.add_space(8.0);
-                        if taskbar_appearance_controls(ui, &mut self.config.taskbar.maximized) {
-                            changed = true;
-                        }
-                    }
-                });
+            } else {
+                if self.render_taskbar_desktop_card(ui) {
+                    changed = true;
+                }
+                ui.add_space(10.0);
+                if self.render_taskbar_maximized_card(ui) {
+                    changed = true;
+                }
+            }
 
             ui.add_space(10.0);
 
@@ -3528,6 +3741,60 @@ impl OxideWallApp {
         }
     }
 
+    fn render_taskbar_desktop_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        egui::Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .rounding(Rounding::same(R_CARD))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Desktop appearance")
+                        .color(TEXT_PRIMARY)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("Style used when no window is maximized on that monitor.")
+                        .color(TEXT_SECONDARY)
+                        .small(),
+                );
+                ui.add_space(8.0);
+                if taskbar_appearance_controls(ui, &mut self.config.taskbar.desktop) {
+                    changed = true;
+                }
+            });
+        changed
+    }
+
+    fn render_taskbar_maximized_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        egui::Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .rounding(Rounding::same(R_CARD))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if setting_row_toggle(
+                    ui,
+                    "Switch when a window is maximized",
+                    "Evaluated per monitor so secondary displays on the desktop keep their own style.",
+                    &mut self.config.taskbar.dynamic_maximized,
+                ) {
+                    changed = true;
+                }
+                if self.config.taskbar.dynamic_maximized {
+                    ui.add_space(8.0);
+                    if taskbar_appearance_controls(ui, &mut self.config.taskbar.maximized) {
+                        changed = true;
+                    }
+                }
+            });
+        changed
+    }
+
     fn render_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
             RichText::new("Settings")
@@ -3543,6 +3810,70 @@ impl OxideWallApp {
         ui.add_space(12.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+        let wide_settings = ui.available_width() >= 820.0;
+        let mut reload_perf = false;
+        if wide_settings {
+            ui.columns(2, |cols| {
+                self.render_settings_general_card(&mut cols[0]);
+                if self.render_settings_perf_and_rules(&mut cols[1]) {
+                    reload_perf = true;
+                }
+            });
+        } else {
+            self.render_settings_general_card(ui);
+            ui.add_space(12.0);
+            if self.render_settings_perf_and_rules(ui) {
+                reload_perf = true;
+            }
+        }
+
+        if reload_perf {
+            self.save_and_reload();
+        }
+
+        ui.add_space(12.0);
+
+        // Exit card
+        egui::Frame::none()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
+            .rounding(Rounding::same(R_CARD))
+            .inner_margin(Margin::same(16.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Quit OxideWall")
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Stops your live wallpaper and exits completely. Closing this window with × keeps it running.",
+                            )
+                            .color(TEXT_SECONDARY)
+                            .small(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new("Quit OxideWall").color(DANGER_TEXT).small(),
+                        )
+                        .fill(DANGER_BG)
+                        .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
+                        .rounding(Rounding::same(R_CONTROL));
+                        if ui.add(btn).clicked() {
+                            let _ = ipc::send_command(&IpcCommand::Shutdown);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn render_settings_general_card(&mut self, ui: &mut egui::Ui) {
         // General settings card
         egui::Frame::none()
             .fill(BG_SURFACE)
@@ -3617,19 +3948,29 @@ impl OxideWallApp {
 
                 ui.separator();
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Wallpaper folder")
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(self.config.wallpaper_dir.to_string_lossy().into_owned())
-                                .color(TEXT_MUTED)
-                                .small(),
-                        );
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    let path_max = (ui.available_width() - 140.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(path_max, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Wallpaper folder")
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        self.config.wallpaper_dir.to_string_lossy().into_owned(),
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .small(),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Change...").clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -3646,9 +3987,9 @@ impl OxideWallApp {
                     });
                 });
             });
+    }
 
-        ui.add_space(12.0);
-
+    fn render_settings_perf_and_rules(&mut self, ui: &mut egui::Ui) -> bool {
         // Performance & Multi-Monitor card
         let mut reload_perf = false;
         egui::Frame::none()
@@ -3726,10 +4067,11 @@ impl OxideWallApp {
                         .small(),
                 );
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let rule_w = (ui.available_width() * 0.42).clamp(110.0, 200.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.rule_exe_draft)
-                            .desired_width(180.0)
+                            .desired_width(rule_w)
                             .hint_text("app.exe"),
                     );
                     egui::ComboBox::from_id_salt("app_rule_action_draft")
@@ -3788,51 +4130,7 @@ impl OxideWallApp {
                     reload_perf = true;
                 }
             });
-
-        if reload_perf {
-            self.save_and_reload();
-        }
-
-        ui.add_space(12.0);
-
-        // Exit card
-        egui::Frame::none()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER_DEFAULT))
-            .rounding(Rounding::same(R_CARD))
-            .inner_margin(Margin::same(16.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Quit OxideWall")
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Stops your live wallpaper and exits completely. Closing this window with × keeps it running.",
-                            )
-                            .color(TEXT_SECONDARY)
-                            .small(),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new("Quit OxideWall").color(DANGER_TEXT).small(),
-                        )
-                        .fill(DANGER_BG)
-                        .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
-                        .rounding(Rounding::same(R_CONTROL));
-                        if ui.add(btn).clicked() {
-                            let _ = ipc::send_command(&IpcCommand::Shutdown);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                });
-            });
-        });
+        reload_perf
     }
 }
 
@@ -3866,14 +4164,47 @@ impl eframe::App for OxideWallApp {
         }
 
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(file) = dropped.into_iter().find_map(|f| f.path) {
-            if is_supported_wallpaper(&file) {
-                self.apply_wallpaper(file);
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .into_iter()
+            .filter_map(|f| f.path)
+            .collect();
+        if !dropped.is_empty() {
+            let mut dock_drops = Vec::new();
+            let mut wallpaper_drop = None;
+            for file in dropped {
+                let is_dock_file = file.is_dir()
+                    || file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map_or(false, |e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "exe" | "lnk" | "bat" | "cmd" | "url" | "msi" | "ps1"
+                            )
+                        });
+                if self.page == Page::Widgets {
+                    if is_dock_file || !is_supported_wallpaper(&file) {
+                        dock_drops.push(file);
+                    } else if wallpaper_drop.is_none() {
+                        wallpaper_drop = Some(file);
+                    }
+                } else if is_supported_wallpaper(&file) {
+                    if wallpaper_drop.is_none() {
+                        wallpaper_drop = Some(file);
+                    }
+                } else if is_dock_file {
+                    dock_drops.push(file);
+                }
+            }
+            if !dock_drops.is_empty() {
+                self.add_dock_paths(dock_drops);
+            } else if let Some(wp) = wallpaper_drop {
+                self.apply_wallpaper(wp);
             } else {
                 self.notice = Some(Notice {
                     text: format!(
-                        "Unsupported file type. Supported: {}",
+                        "Unsupported file type. Wallpapers: {} — or drop apps/folders for Shortcut Dock.",
                         SUPPORTED_EXTENSIONS.join(", ")
                     ),
                     is_error: true,
@@ -3883,9 +4214,12 @@ impl eframe::App for OxideWallApp {
 
         self.render_sidebar(ctx);
 
+        let compact_panel = ctx.screen_rect().width() < 720.0;
         let mut restart_service_requested = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(Margin::same(20.0)))
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(Margin::same(
+                if compact_panel { 12.0 } else { 20.0 },
+            )))
             .show(ctx, |ui| {
                 if let Some(ref err) = self.last_error {
                     banner(ui, err, true, false);
@@ -3948,11 +4282,16 @@ impl eframe::App for OxideWallApp {
                 R_CARD,
                 Stroke::new(2.0_f32, ACCENT),
             );
+            let drop_msg = if self.page == Page::Widgets {
+                "Drop apps (.exe, .lnk) or folders to add to Shortcut Dock"
+            } else {
+                "Drop video/.html wallpaper — or drop apps/folders to add to Shortcut Dock"
+            };
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop video or .html wallpaper to apply",
-                egui::FontId::proportional(17.0_f32),
+                drop_msg,
+                egui::FontId::proportional(16.0_f32),
                 TEXT_PRIMARY,
             );
         }
@@ -4524,6 +4863,45 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
+fn sidebar_nav_icon(
+    ui: &mut egui::Ui,
+    active: bool,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Rect, Color32),
+) -> egui::Response {
+    let size = Vec2::new(42.0, 36.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let bg = if active {
+        BG_ACTIVE
+    } else if resp.hovered() {
+        BG_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        ACCENT
+    } else if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, R_CONTROL, bg);
+    }
+    if active {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + 8.0),
+            egui::pos2(rect.left() + 3.0, rect.bottom() - 8.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, ACCENT);
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), icons::icon_size());
+    draw_icon(ui.painter(), icon_rect, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 fn setting_row_toggle(
     ui: &mut egui::Ui,
     title: &str,
@@ -4531,11 +4909,16 @@ fn setting_row_toggle(
     value: &mut bool,
 ) -> bool {
     let mut changed = false;
+    let text_max_w = (ui.available_width() - 48.0).max(110.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).color(TEXT_PRIMARY).strong());
-            ui.label(RichText::new(description).color(TEXT_MUTED).small());
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_max_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.add(egui::Label::new(RichText::new(title).color(TEXT_PRIMARY).strong()).wrap());
+                ui.add(egui::Label::new(RichText::new(description).color(TEXT_MUTED).small()).wrap());
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if toggle_switch(ui, value).changed() {
                 changed = true;
@@ -4707,8 +5090,8 @@ pub fn run_ui() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_title("OxideWall")
             .with_icon(icon_data)
-            .with_inner_size([980.0, 650.0])
-            .with_min_inner_size([740.0, 480.0])
+            .with_inner_size([1020.0, 680.0])
+            .with_min_inner_size([520.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

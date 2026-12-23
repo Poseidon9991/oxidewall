@@ -16,7 +16,7 @@
   <sub>Live desktop capture with the Mond clock, Minimal media controls reading playback from Brave, live mirrored FFT audio bars, GPU load and VRAM readout, and CPU, RAM, and drive space.</sub>
 </p>
 
-OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons, styles the Windows 11 taskbar, and renders 12 native desktop widgets across 18 skins with Khmer font and numeral support. It does not ship `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.32 MB.
+OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons, styles the Windows 11 taskbar, and renders 12 native desktop widgets across 18 skins with Khmer font and numeral support. It does not ship `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.33 MB.
 
 ## Showcase
 
@@ -73,7 +73,7 @@ Widgets render with a pure-Rust premultiplied BGRA canvas (`RgbaCanvas` in `src/
 | Audio visualizer | WASAPI loopback capture fed into a pure-Rust 512-point Hann-windowed radix-2 Cooley-Tukey FFT mapped to 24 logarithmic bands. Supports 6 modes (`Bars`, `Mirror`, `Wave`, `Dots`, `Ring`, `Orb`) and 4 palettes (`Skin`, `Rainbow`, `Sunset`, `Aurora`), and sends zero frame updates during silence. |
 | Network speed | Live download and upload rates plus a 28-point dual sparkline from 64-bit `GetIfTable2` counters. |
 | GPU and VRAM | Adapter name, GPU utilization, dedicated VRAM usage, and NVIDIA temperature via runtime-loaded `nvml.dll`. Falls back to DXGI and PDH 3D counters on AMD and Intel. |
-| Shortcut dock | Up to eight clickable launcher buttons that open apps or folders through `ShellExecuteW` on click only. |
+| Shortcut dock | Up to eight clickable launcher buttons in **Horizontal** or **Vertical** layout that open apps or folders through `ShellExecuteW` on click only. Supports native drag-and-drop (`WM_DROPFILES` onto the desktop dock or dropping `.exe`/`.lnk`/folders into the control panel) and item reordering. |
 | Sticky photo card | Local `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, or `.gif` images decoded through Windows Imaging Component (WIC) in premultiplied BGRA32, preserving PNG alpha cutouts. Optional caption. |
 | Quick note | Standalone multiline scratchpad synced with the Desk Hub. |
 | To-do list | Standalone checklist with completion counter, toggle, delete, and add input synced with the Desk Hub. |
@@ -205,7 +205,7 @@ Use these commands to confirm the counts referenced in this document:
 cargo test --quiet
 ```
 
-The suite reports 43 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
+The suite reports 45 passed, 0 failed, and 1 ignored (`transcodes_local_4k_video_to_1080p`, which expects a local 4K sample).
 
 ## Project layout
 
