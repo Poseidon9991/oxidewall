@@ -16,7 +16,7 @@
   <sub>Live desktop capture with the Mond clock, Minimal media controls reading playback from Brave, live mirrored FFT audio bars, GPU load and VRAM readout, and CPU, RAM, and drive space.</sub>
 </p>
 
-OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons, styles the Windows 11 taskbar, and renders 12 native desktop widgets across 18 skins with Khmer font and numeral support. It does not ship `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.30 MB.
+OxideWall plays local videos and sandboxed HTML wallpapers behind Windows desktop icons, styles the Windows 11 taskbar, and renders 12 native desktop widgets across 18 skins with Khmer font and numeral support. It does not ship `libmpv`, `ffmpeg`, or Electron. The Inno Setup installer is 4.32 MB.
 
 ## Showcase
 
@@ -26,10 +26,10 @@ OxideWall plays local videos and sandboxed HTML wallpapers behind Windows deskto
   <img src="assets/screenshots/control-panel.png" alt="OxideWall control panel showing Library, Widgets, Taskbar, History, Schedule, and Settings navigation" width="100%" />
 </p>
 
-### Widget skins (12 of 18 shown)
+### All 18 unique widget skins
 
 <p align="center">
-  <img src="assets/screenshots/skins-showcase.png" alt="Twelve of eighteen OxideWall widget skins showing Clock and System Monitor pairs" width="100%" />
+  <img src="assets/screenshots/skins-showcase.png" alt="All eighteen OxideWall widget skins showing unique Clock and System Monitor designs" width="100%" />
 </p>
 
 ### Khmer numerals, dates, and fonts on any skin
@@ -91,17 +91,17 @@ Every skin uses its own display font face, layout geometry, and procedural artwo
 - **Cyber HUD.** `Impact` and `Consolas` chamfered panel with scanlines, corner brackets, and segmented LED meters.
 - **Retro CRT.** `Consolas` double-bordered amber terminal with recessed screen wells and block meters.
 - **Neon.** `Candara` violet-to-cyan gradient card with a circular seconds dial and a progress ring around the play button.
-- **Sakura.** `Georgia` and `Yu Gothic UI` plum-velvet card with drawn cherry blossom petals and a Japanese weekday seal stamp.
-- **Manga.** `Segoe Print` and `Yu Gothic UI` light paper comic panel with thick black ink borders, hard offset drop shadows, halftone corner dots, and crimson accents.
-- **Mecha.** `OCR A Extended` and `Consolas` gunmetal cockpit with diagonal orange hazard stripes, lime corner tabs, and unit serial tags.
-- **Ghibli.** `Palatino Linotype` forest-teal card with a double gold frame, corner diamonds, and warm bokeh dots.
-- **Vapor.** `Century Gothic` twilight gradient card with a sliced sunset orb and a receding cyan perspective grid.
-- **Summer.** `Arial Rounded MT Bold` and `Calibri` tropical coastal gradient card with a soft sun orb and layered ocean waves.
-- **Minecraft.** `Lucida Console` and `Consolas` blocky inventory panel with a pixel grass rim, beveled 3D border, and segmented XP-style meters.
-- **Y2K.** `Verdana` and `Tahoma` liquid chrome card with glossy sheen and starburst accents.
-- **Pop Art.** `Arial Black` and `Franklin Gothic Medium` cream comic panel with a bold magenta offset shadow and halftone pop colors.
-- **Lo-Fi.** `Cambria` and `Calibri` rainy indigo dusk card with diagonal rain streaks and warm lamp bokeh.
-- **Nordic.** `Franklin Gothic Book` Polar Night slate card with muted frost accents and crisp hairline bars.
+- **Sakura.** `Georgia` and `Yu Gothic UI` Japanese Ema card with a vertical crimson Kanji seal, blossom seconds pillar, 180° folding-fan gauges, and pill drive cards.
+- **Manga.** `Segoe Print` and `Yu Gothic UI` light comic strip with a crimson spine, speech-bubble seconds callout, and a two-panel black-ink stat grid.
+- **Mecha.** `OCR A Extended` and `Consolas` gunmetal cockpit with hazard stripes, telemetry seconds sidebar, and a 2×2 tactical cockpit module matrix.
+- **Ghibli.** `Palatino Linotype` storybook double-gold frame with a 180° golden sun-arch pocket watch, vertical botanical apothecary vials, and a parchment drive ledger.
+- **Vapor.** `Century Gothic` retro 80s Win95 synthwave window with a gradient titlebar, centered horizon clock, arcade LED counters, and a receding cyan grid.
+- **Summer.** `Arial Rounded MT Bold` and `Calibri` tropical beach boarding pass with transparent semicircular edge notches, sun dial, 180° coastal tide arcs, and layered waves.
+- **Minecraft.** `Lucida Console` and `Consolas` 3D stone-beveled inventory panel with a pixel grass rim, recessed Overworld clock slot, HP/Armor pixel cells, and hotbar durability drive slots.
+- **Y2K.** `Verdana` and `Tahoma` liquid chrome MP3 capsule (`r=24` pill shell) with an icy pill LCD screen, metallic seconds bubble, vertical glossy glass tubes, and starbursts.
+- **Pop Art.** `Arial Black` and `Franklin Gothic Medium` Warhol split-poster with Ben-Day polka dots, hot-pink offset shadow, and a 2×2 color-block quadrant grid.
+- **Lo-Fi.** `Cambria` and `Calibri` rainy indigo windowpane with desk-lamp glow, twin cassette tape spindles, and analog studio mixer fader knobs.
+- **Nordic.** `Franklin Gothic Book` Scandinavian architectural grid card (`r=6`) with a left frost stitch, split footer clock, and two-column minimalist data ledger.
 
 ### Khmer typography and numerals
 

@@ -777,17 +777,17 @@ fn base_size_for_drives(
                 WidgetStyle::Cyber => (288, 42 + (2 + n) * 28),
                 WidgetStyle::Retro => (292, 54 + (2 + n) * 22),
                 WidgetStyle::Neon => (304, 150),
-                WidgetStyle::Sakura => (292, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
-                WidgetStyle::Manga => (298, 48 + (2 + n) * 29),
-                WidgetStyle::Mecha => (302, 48 + (2 + n) * 28),
-                WidgetStyle::Ghibli => (292, 126 + if n > 0 { 16 + n * 24 } else { 0 }),
-                WidgetStyle::Vapor => (302, 52 + (2 + n) * 28),
-                WidgetStyle::Summer => (296, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
-                WidgetStyle::Minecraft => (302, 54 + (2 + n) * 28),
-                WidgetStyle::Y2K => (306, 52 + (2 + n) * 27),
-                WidgetStyle::Pop => (304, 52 + (2 + n) * 29),
-                WidgetStyle::LoFi => (296, 128 + if n > 0 { 16 + n * 24 } else { 0 }),
-                WidgetStyle::Nordic => (288, 126 + if n > 0 { 16 + n * 25 } else { 0 }),
+                WidgetStyle::Sakura => (296, 176),
+                WidgetStyle::Manga => (302, 102 + n * 28),
+                WidgetStyle::Mecha => (306, 182),
+                WidgetStyle::Ghibli => (298, 168),
+                WidgetStyle::Vapor => (306, 182),
+                WidgetStyle::Summer => (304, 178),
+                WidgetStyle::Minecraft => (308, 178),
+                WidgetStyle::Y2K => (312, 168),
+                WidgetStyle::Pop => (308, 186),
+                WidgetStyle::LoFi => (302, 54 + (2 + n) * 28),
+                WidgetStyle::Nordic => (296, 160),
             }
         }
         _ => base_size(kind, style),
@@ -1784,6 +1784,179 @@ impl RgbaCanvas {
             let len = 14.0 + (i % 3) as f32 * 7.0;
             self.draw_aa_capsule(rx, ry, rx - len * 0.35, ry + len, 0.75, color, 48 + (i % 3) as u8 * 14);
         }
+    }
+
+    /// Anti-aliased partial arc (e.g., 180° semicircular tide/sun/fan gauge).
+    /// `start_deg`: 180.0 = 9-o'clock left, sweeping clockwise by `sweep_deg` (e.g. 180.0 = top half).
+    fn draw_aa_arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        thickness: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        frac: f32,
+        track: Rgb,
+        track_alpha: u8,
+        fill_a: Rgb,
+        fill_b: Rgb,
+    ) {
+        let r_half = thickness * 0.5;
+        let pad = (radius + r_half + 3.0).ceil() as i32;
+        let x0 = (cx as i32 - pad).max(0);
+        let x1 = (cx as i32 + pad).min(self.w);
+        let y0 = (cy as i32 - pad).max(0);
+        let y1 = (cy as i32 + pad).min(self.h);
+        let tr_a = track_alpha as f32 / 255.0;
+        let clamped = frac.clamp(0.0, 1.0);
+        let sweep = sweep_deg.max(1.0);
+
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (r_half + 0.7 - (dist - radius).abs()).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                // Screen angle: 0° = right (+x), 90° = down (+y), 180° = left (-x), 270° = up (-y)
+                let mut deg = dy.atan2(dx).to_degrees();
+                if deg < 0.0 {
+                    deg += 360.0;
+                }
+                let mut rel = deg - start_deg;
+                while rel < 0.0 {
+                    rel += 360.0;
+                }
+                while rel >= 360.0 {
+                    rel -= 360.0;
+                }
+                if rel > sweep {
+                    continue;
+                }
+                let t = rel / sweep;
+                if clamped > 0.0 && t <= clamped {
+                    let c = fill_a.mix(fill_b, (t / clamped.max(0.001)).clamp(0.0, 1.0));
+                    self.blend_px(x, y, c, cov);
+                } else {
+                    self.blend_px(x, y, track, cov * tr_a);
+                }
+            }
+        }
+    }
+
+    /// Carves a smooth anti-aliased transparent circular notch out of premultiplied BGRA pixels.
+    fn punch_circle_notch(&mut self, cx: f32, cy: f32, r: f32) {
+        let x0 = (cx - r - 2.0).floor() as i32;
+        let x1 = (cx + r + 2.0).ceil() as i32;
+        let y0 = (cy - r - 2.0).floor() as i32;
+        let y1 = (cy + r + 2.0).ceil() as i32;
+        for y in y0.max(0)..y1.min(self.h) {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0.max(0)..x1.min(self.w) {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let keep = (dist - r + 0.5).clamp(0.0, 1.0);
+                if keep < 1.0 {
+                    let idx = ((y * self.w + x) * 4) as usize;
+                    for ch in 0..4 {
+                        self.data[idx + ch] = (self.data[idx + ch] as f32 * keep).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Crisp Ben-Day polka dot field for Pop Art panels.
+    fn draw_polka_dots(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, step: i32, radius: f32, color: Rgb, alpha: u8) {
+        let step = step.max(6);
+        let mut row = 0;
+        let mut y = y0;
+        while y < y1 {
+            let ox = if row % 2 == 1 { step / 2 } else { 0 };
+            let mut x = x0 + ox;
+            while x < x1 {
+                self.draw_aa_circle_fill(x as f32, y as f32, radius, color, alpha);
+                x += step;
+            }
+            y += step;
+            row += 1;
+        }
+    }
+
+    /// Minecraft-style chunky beveled pixel cell bar (1px dark frame + inner top-left highlight).
+    fn draw_pixel_cell_bar(&mut self, l: i32, t: i32, r: i32, b: i32, frac: f32, fill: Rgb, hi: Rgb, track: Rgb, cells: i32) {
+        let n = cells.max(5);
+        let gap = 2;
+        let cell_w = (((r - l) - gap * (n - 1)) / n).max(5);
+        let lit = (frac.clamp(0.0, 1.0) * n as f32).round() as i32;
+        for i in 0..n {
+            let cl = l + i * (cell_w + gap);
+            let cr = (cl + cell_w).min(r);
+            self.fill_rect(cl, t, cr, b, Rgb::new(14, 14, 14), 245);
+            if cr - cl > 2 && b - t > 2 {
+                if i < lit {
+                    self.fill_rect(cl + 1, t + 1, cr - 1, b - 1, fill, 250);
+                    self.fill_rect(cl + 1, t + 1, (cl + 3).min(cr - 1), (t + 3).min(b - 1), hi, 240);
+                } else {
+                    self.fill_rect(cl + 1, t + 1, cr - 1, b - 1, track, 210);
+                }
+            }
+        }
+    }
+
+    /// Lo-Fi analog mixer horizontal fader track + warm glowing circular knob.
+    fn draw_fader_bar(&mut self, l: i32, t: i32, r: i32, b: i32, frac: f32, fill: Rgb, track: Rgb, knob: Rgb, scale: f32) {
+        let cy = (t + b) / 2;
+        let th = sc(2, scale).max(2);
+        self.fill_rounded_rect(l, cy - th / 2, r, cy - th / 2 + th, 1.5, track, 200);
+        let f = frac.clamp(0.0, 1.0);
+        let kx = l as f32 + ((r - l) as f32 * f);
+        let fw = (kx - l as f32).round() as i32;
+        if fw > 2 {
+            self.fill_rounded_rect(l, cy - th / 2, l + fw, cy - th / 2 + th, 1.5, fill, 245);
+        }
+        let kr = (4.5 * scale).max(4.0);
+        self.draw_aa_circle_fill(kx, cy as f32, kr + 2.5, fill, 55);
+        self.draw_aa_circle_fill(kx, cy as f32, kr, knob, 255);
+        self.draw_aa_circle_stroke(kx, cy as f32, kr, 1.1, Rgb::new(255, 246, 224), 190);
+    }
+
+    /// Retro 80s/90s synthwave window titlebar strip with 3 tiny window buttons.
+    fn draw_win95_titlebar(&mut self, l: i32, t: i32, r: i32, b: i32, c1: Rgb, c2: Rgb, scale: f32) {
+        let w = (r - l).max(1);
+        for x in l..r {
+            let t_x = (x - l) as f32 / w as f32;
+            self.fill_rect(x, t, x + 1, b, c1.mix(c2, t_x), 242);
+        }
+        self.fill_rect(l, b - 1, r, b, Rgb::new(14, 10, 26), 210);
+        // 3 miniature retro window buttons on the right
+        let btn_sz = (b - t - sc(6, scale)).max(7);
+        let by = t + ((b - t) - btn_sz) / 2;
+        let gap = sc(3, scale).max(2);
+        for i in 0..3 {
+            let bx = r - sc(8, scale) - (3 - i) * btn_sz - (2 - i) * gap;
+            self.fill_rect(bx, by, bx + btn_sz, by + btn_sz, Rgb::new(220, 214, 232), 235);
+            self.fill_rect(bx, by, bx + btn_sz, by + 1, Rgb::new(255, 255, 255), 240);
+            self.fill_rect(bx, by + btn_sz - 1, bx + btn_sz, by + btn_sz, Rgb::new(56, 36, 78), 230);
+        }
+    }
+
+    /// Y2K vertical liquid-chrome glass capsule meter with vertical specular reflection.
+    fn draw_glossy_vbar(&mut self, l: i32, t: i32, r: i32, b: i32, frac: f32, c1: Rgb, c2: Rgb, track: Rgb) {
+        let rad = ((r - l) as f32 * 0.48).min(10.0);
+        self.fill_rounded_rect(l, t, r, b, rad, track, 200);
+        let h = (b - t).max(1);
+        let fill_h = ((h as f32) * frac.clamp(0.0, 1.0)).round() as i32;
+        if fill_h > 3 {
+            self.fill_rounded_rect_grad(l + 1, b - fill_h, r - 1, b - 1, (rad - 1.0).max(2.0), c1, c2, 248, false);
+        }
+        // Vertical glass specular streak
+        let sx = l + ((r - l) / 4).max(2);
+        self.fill_rounded_rect(sx, t + 3, (sx + 2).min(r - 2), b - 3, 1.0, Rgb::new(255, 255, 255), 85);
+        self.stroke_rounded_rect(l, t, r, b, rad, 1.1, Rgb::new(210, 234, 255), c1, 185);
     }
 
     fn blit_pbgra_centered(&mut self, photo: &DecodedPhoto, dst_l: i32, dst_t: i32, dst_r: i32, dst_b: i32, round_r: f32) {
@@ -3024,78 +3197,108 @@ impl WidgetShared {
             cv.draw_diamond(dc, h as f32 - dc, sc(3, scale) as f32, pal.accent2, 200);
             cv.draw_diamond(w as f32 - dc, h as f32 - dc, sc(3, scale) as f32, pal.accent2, 200);
         } else if pal.vapor {
-            let rad = sc(14, scale) as f32;
-            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
-            let sun_r = (h as f32 * 0.25).min(sc(28, scale) as f32);
-            cv.draw_vapor_sun(w as f32 - sun_r - sc(18, scale) as f32, sc(14, scale) as f32 + sun_r, sun_r);
-            // Soft twilight scrim so foreground digits and buttons stay crisp over the sun orb.
-            cv.fill_rounded_rect(0, 0, w, h, rad, Rgb::new(26, 12, 52), 112);
-            cv.draw_vapor_grid(h - sc(24, scale), h - 4, pal.accent2, 125);
-            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent, pal.accent2, 240);
+            // Retro 80s synthwave window: sharp outer frame + gradient Win95 titlebar + sunset horizon & cyan grid
+            let rad = sc(4, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 248, false);
+            let tb_h = sc(21, scale);
+            cv.draw_win95_titlebar(2, 2, w - 2, tb_h, pal.accent, pal.accent2, scale);
+            let sun_r = (h as f32 * 0.24).min(sc(28, scale) as f32);
+            cv.draw_vapor_sun(w as f32 * 0.5, tb_h as f32 + sun_r * 1.15, sun_r);
+            // Soft twilight scrim below titlebar so foreground digits stay crisp over the orb
+            cv.fill_rect(2, tb_h, w - 2, h - 2, Rgb::new(22, 10, 46), 118);
+            cv.draw_vapor_grid(h - sc(26, scale), h - 3, pal.accent2, 138);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.8), pal.accent, pal.accent2, 245);
         } else if pal.summer {
-            let rad = sc(16, scale) as f32;
-            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
-            let sun_r = (h as f32 * 0.20).min(sc(22, scale) as f32);
-            let sx = w as f32 - sun_r - sc(18, scale) as f32;
-            let sy = sc(14, scale) as f32 + sun_r;
-            cv.draw_aa_circle_fill(sx, sy, sun_r * 1.45, pal.accent3, 22);
-            cv.draw_aa_circle_fill(sx, sy, sun_r, pal.accent3, 56);
-            cv.draw_aa_circle_fill(sx, sy, sun_r * 0.72, Rgb::new(255, 242, 188), 64);
-            cv.draw_summer_waves(h - sc(32, scale), pal.accent2, pal.accent3, rad);
-            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.3), pal.border, pal.accent2, 225);
-        } else if pal.minecraft {
-            cv.fill_rect(0, 0, w, h, pal.bg, 250);
-            cv.draw_minecraft_grass_rim(Rgb::new(92, 178, 56), Rgb::new(118, 210, 74), Rgb::new(112, 76, 46));
-            // Classic 3D Minecraft inventory bevel border
-            cv.fill_rect(0, 0, w, 2, Rgb::new(164, 168, 160), 235);
-            cv.fill_rect(0, 0, 2, h, Rgb::new(164, 168, 160), 220);
-            cv.fill_rect(0, h - 2, w, h, Rgb::new(18, 18, 18), 245);
-            cv.fill_rect(w - 2, 0, w, h, Rgb::new(18, 18, 18), 245);
-            cv.stroke_rounded_rect(0, 0, w, h, 0.0, bw.max(1.5), border, border, 235);
-        } else if pal.y2k {
-            let rad = sc(16, scale) as f32;
-            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
-            // Liquid chrome top specular highlight band
+            // Tropical Beach Postcard / Boarding Pass with true transparent side ticket notches + ocean waves
+            let rad = sc(18, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 248, false);
+            // Warm upper sunlit wash
             cv.fill_rounded_rect_grad(
-                sc(4, scale),
+                sc(6, scale),
                 sc(3, scale),
-                w - sc(4, scale),
-                sc(20, scale),
-                (rad - 3.0).max(4.0),
-                Rgb::new(236, 244, 255),
-                Rgb::new(140, 178, 228),
-                52,
+                w - sc(6, scale),
+                sc(28, scale),
+                (rad - 4.0).max(6.0),
+                pal.accent3,
+                pal.bg,
+                34,
                 false,
             );
-            cv.draw_starburst(w as f32 - sc(24, scale) as f32, sc(24, scale) as f32, sc(11, scale) as f32, pal.accent3, 220);
-            cv.draw_starburst(w as f32 - sc(42, scale) as f32, sc(36, scale) as f32, sc(5, scale) as f32, pal.accent2, 200);
-            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.6), pal.accent3, pal.accent, 235);
-            cv.stroke_rounded_rect(sc(3, scale), sc(3, scale), w - sc(3, scale), h - sc(3, scale), (rad - 2.0).max(4.0), 0.9, Rgb::new(255, 255, 255), pal.accent2, 90);
+            cv.draw_summer_waves(h - sc(30, scale), pal.accent2, pal.accent3, rad);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.4), pal.accent3, pal.accent2, 225);
+            // Carve true per-pixel alpha boarding-pass notches on left and right edges
+            let notch_r = sc(7, scale) as f32;
+            let notch_y = h as f32 * 0.52;
+            cv.punch_circle_notch(0.0, notch_y, notch_r);
+            cv.punch_circle_notch(w as f32, notch_y, notch_r);
+            cv.draw_aa_arc(0.0, notch_y, notch_r, 1.3, 270.0, 180.0, 1.0, pal.border, 220, pal.accent3, pal.accent2);
+            cv.draw_aa_arc(w as f32, notch_y, notch_r, 1.3, 90.0, 180.0, 1.0, pal.border, 220, pal.accent2, pal.accent3);
+        } else if pal.minecraft {
+            // Classic chunky Minecraft 3D stone-beveled inventory panel + pixel grass rim
+            cv.fill_rect(0, 0, w, h, pal.bg, 252);
+            cv.draw_minecraft_grass_rim(Rgb::new(92, 178, 56), Rgb::new(118, 210, 74), Rgb::new(112, 76, 46));
+            // 3px outer stone bevel (light top/left, dark bottom/right)
+            cv.fill_rect(0, 0, w, 3, Rgb::new(186, 192, 180), 240);
+            cv.fill_rect(0, 0, 3, h, Rgb::new(172, 178, 168), 230);
+            cv.fill_rect(0, h - 3, w, h, Rgb::new(14, 14, 14), 250);
+            cv.fill_rect(w - 3, 0, w, h, Rgb::new(14, 14, 14), 250);
+            cv.stroke_rounded_rect(3, 3, w - 3, h - 3, 0.0, 1.2, Rgb::new(66, 62, 58), Rgb::new(26, 24, 22), 235);
+        } else if pal.y2k {
+            // 2000s Liquid Chrome MP3 Capsule: super-rounded pill shell + glossy top dome + starbursts
+            let rad = sc(24, scale).min(h / 2 - 2) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 248, false);
+            // Glossy Frutiger/Y2K upper glass dome sheen
+            cv.fill_rounded_rect_grad(
+                sc(6, scale),
+                sc(4, scale),
+                w - sc(6, scale),
+                (h as f32 * 0.34) as i32,
+                (rad - 4.0).max(8.0),
+                Rgb::new(240, 248, 255),
+                Rgb::new(120, 178, 240),
+                48,
+                false,
+            );
+            cv.draw_starburst(w as f32 - sc(24, scale) as f32, sc(22, scale) as f32, sc(11, scale) as f32, pal.accent3, 235);
+            cv.draw_starburst(w as f32 - sc(42, scale) as f32, sc(32, scale) as f32, sc(5, scale) as f32, pal.accent2, 215);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(2.0), Rgb::new(226, 240, 255), pal.accent, 245);
+            cv.stroke_rounded_rect(sc(3, scale), sc(3, scale), w - sc(3, scale), h - sc(3, scale), (rad - 2.5).max(6.0), 1.0, pal.accent2, pal.accent3, 120);
         } else if pal.pop {
-            let off = sc(5, scale).max(4);
+            // Warhol / Lichtenstein Pop Art: bold dual color-block + Ben-Day polka dots + hot-pink drop shadow
+            let off = sc(6, scale).max(5);
             let pw = w - off;
             let ph = h - off;
-            // Vibrant hot-magenta hard offset block shadow
-            cv.fill_rect(off, off, w, h, pal.accent, 248);
-            cv.fill_rect(0, 0, pw, ph, pal.bg, 253);
-            cv.fill_rect(0, 0, pw, sc(6, scale).max(5), pal.accent2, 255);
-            cv.draw_aa_circle_fill(pw as f32 - sc(18, scale) as f32, ph as f32 - sc(16, scale) as f32, sc(7, scale) as f32, pal.accent3, 185);
-            cv.draw_aa_circle_fill(pw as f32 - sc(32, scale) as f32, ph as f32 - sc(12, scale) as f32, sc(4, scale) as f32, pal.accent, 195);
-            cv.stroke_rounded_rect(0, 0, pw, ph, 0.0, bw.max(2.6), Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+            cv.fill_rect(off, off, w, h, pal.accent, 252);
+            cv.fill_rect(0, 0, pw, ph, pal.bg, 254);
+            // Ben-Day cyan polka dot field across right half
+            cv.draw_polka_dots(pw / 2, sc(8, scale), pw - sc(6, scale), ph - sc(8, scale), sc(9, scale), 1.7 * scale, pal.accent2, 95);
+            cv.stroke_rounded_rect(0, 0, pw, ph, 0.0, bw.max(2.8), Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
         } else if pal.lofi {
-            let rad = sc(16, scale) as f32;
-            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 246, false);
+            // Cozy Rainy Windowpane: deep indigo dusk + faint glass mullions + warm amber bottom-left lamp glow
+            let rad = sc(12, scale) as f32;
+            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 248, false);
+            // Subtle windowpane crossbars
+            let mx = (w as f32 * 0.66) as i32;
+            let my = sc(34, scale);
+            cv.fill_rect(mx, 3, mx + 2, h - 3, Rgb::new(72, 64, 108), 55);
+            cv.fill_rect(3, my, w - 3, my + 2, Rgb::new(72, 64, 108), 55);
+            // Warm cozy desk-lamp glow in bottom-left
+            cv.draw_aa_circle_fill(sc(34, scale) as f32, h as f32 - sc(18, scale) as f32, sc(42, scale) as f32, pal.accent, 22);
+            cv.draw_aa_circle_fill(sc(34, scale) as f32, h as f32 - sc(18, scale) as f32, sc(18, scale) as f32, pal.accent3, 24);
             cv.draw_lofi_rain(pal.accent2);
-            cv.draw_aa_circle_fill(w as f32 - sc(28, scale) as f32, sc(26, scale) as f32, sc(18, scale) as f32, pal.accent, 22);
-            cv.draw_aa_circle_fill(w as f32 - sc(28, scale) as f32, sc(26, scale) as f32, 2.6 * scale, pal.accent, 115);
-            cv.fill_rect(sc(16, scale), 2, w - sc(16, scale), 4, pal.accent, 190);
-            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.2), pal.border, pal.accent2, 200);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.3), pal.border, pal.accent, 210);
         } else if pal.nordic {
-            let rad = sc(14, scale) as f32;
-            cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 244, false);
-            cv.fill_rect(sc(18, scale), 2, sc(68, scale), 4, pal.accent, 235);
-            cv.draw_diamond(w as f32 - sc(18, scale) as f32, sc(18, scale) as f32, sc(3, scale) as f32, pal.accent2, 210);
-            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.1), pal.border, pal.accent3, 195);
+            // Scandinavian Architectural Grid Card: crisp matte Polar Night slate (r=6), razor-thin border + left frost stitch
+            let rad = sc(6, scale) as f32;
+            cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 246);
+            // Minimalist left ice-blue vertical stitch
+            cv.fill_rect(0, sc(14, scale), sc(3, scale).max(3), h - sc(14, scale), pal.accent, 240);
+            // Subtle architectural corner tick top-right
+            let tx = w - sc(14, scale);
+            let ty = sc(14, scale);
+            cv.fill_rect(tx - sc(5, scale), ty, tx + sc(5, scale), ty + 1, pal.border, 180);
+            cv.fill_rect(tx, ty - sc(5, scale), tx + 1, ty + sc(5, scale), pal.border, 180);
+            cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(1.0), pal.border, pal.border, 210);
         } else if pal.retro {
             let rad = sc(6, scale) as f32;
             cv.fill_rounded_rect(0, 0, w, h, rad, pal.bg, 246);
@@ -3205,10 +3408,15 @@ impl WidgetShared {
                     235,
                 );
                 let right_l = stem_x + sc(12, scale);
-                let short_day = &day_name[..day_name.len().min(3)];
+                let sday = short_day(day_name, khmer);
                 let parts: Vec<&str> = date_s.split(' ').collect();
                 let dm = if parts.len() >= 2 {
-                    format!("{} {}", parts[0], &parts[1][..parts[1].len().min(3)])
+                    let m3: String = if khmer {
+                        parts[1].to_string()
+                    } else {
+                        parts[1].chars().take(3).collect()
+                    };
+                    format!("{} {m3}", parts[0])
                 } else {
                     date_s.clone()
                 };
@@ -3216,7 +3424,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
-                    short_day,
+                    sday,
                     mk_rect(right_l, sc(20, scale), w - sc(8, scale), sc(38, scale)),
                     pal.accent,
                     245,
@@ -3366,7 +3574,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
-                    &day_name[..day_name.len().min(3)],
+                    short_day(day_name, khmer),
                     mk_rect(ring_cx - sc(30, scale), ring_cy + sc(6, scale), ring_cx + sc(30, scale), ring_cy + sc(22, scale)),
                     pal.text_sec,
                     220,
@@ -3478,7 +3686,7 @@ impl WidgetShared {
                 cv.draw_alpha_text(
                     sdc,
                     f.badge,
-                    &format!("// {}  {}", &day_name[..day_name.len().min(3)], date_s),
+                    &format!("// {}  {}", short_day(day_name, khmer), date_s),
                     mk_rect(pad, sc(92, scale), w - pad, h - sc(6, scale)),
                     pal.text_sec,
                     230,
@@ -3487,33 +3695,52 @@ impl WidgetShared {
                     false,
                 );
             } else if pal.sakura {
+                // Japanese Ema / Hanko Calendar: crimson right seal + slender vertical seconds pillar + serif time
                 let seal_r = w - pad;
                 let seal_l = seal_r - sc(38, scale);
-                let seal_t = sc(22, scale);
-                let seal_b = sc(86, scale);
-                cv.fill_rounded_rect(seal_l, seal_t, seal_r, seal_b, sc(8, scale) as f32, pal.accent3, 235);
-                cv.stroke_rounded_rect(seal_l + 2, seal_t + 2, seal_r - 2, seal_b - 2, sc(6, scale) as f32, 1.0, pal.accent2, pal.accent2, 180);
-                cv.draw_alpha_text(sdc, f.time_md, weekday_jp(day_name), mk_rect(seal_l, seal_t + sc(2, scale), seal_r, seal_t + sc(42, scale)), Rgb::new(255, 248, 250), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.badge, "曜", mk_rect(seal_l, seal_t + sc(40, scale), seal_r, seal_b - sc(4, scale)), pal.accent2, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let seal_t = sc(18, scale);
+                let seal_b = h - sc(18, scale);
+                cv.fill_rounded_rect(seal_l, seal_t, seal_r, seal_b, sc(8, scale) as f32, pal.accent3, 240);
+                cv.stroke_rounded_rect(seal_l + 2, seal_t + 2, seal_r - 2, seal_b - 2, sc(6, scale) as f32, 1.0, pal.accent2, pal.accent2, 190);
+                cv.draw_alpha_text(sdc, f.time_md, weekday_jp(day_name), mk_rect(seal_l, seal_t + sc(6, scale), seal_r, seal_t + sc(48, scale)), Rgb::new(255, 248, 250), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, "曜", mk_rect(seal_l, seal_t + sc(46, scale), seal_r, seal_b - sc(6, scale)), pal.accent2, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
 
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "時刻 · LOCAL TIME" }, mk_rect(pad, sc(12, scale), seal_l - sc(8, scale), sc(28, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), seal_l - sc(8, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), seal_l - sc(6, scale), h - sc(16, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
-                let bt = h - sc(11, scale);
-                cv.fill_rounded_rect(pad, bt, w - pad, bt + 3, 1.5, pal.track, 200);
-                let fw = ((w - pad * 2) as f32 * (sec as f32 / 59.0)) as i32;
-                if fw > 2 {
-                    cv.fill_rounded_rect_grad(pad, bt, pad + fw, bt + 3, 1.5, pal.accent3, pal.accent2, 255, true);
+                // Vertical blossom seconds pillar immediately left of seal
+                let pil_x = seal_l - sc(10, scale);
+                let pil_h = (seal_b - seal_t).max(12);
+                cv.fill_rounded_rect(pil_x, seal_t, pil_x + sc(4, scale).max(3), seal_b, 2.0, pal.track, 200);
+                let pf = (pil_h as f32 * (sec as f32 / 59.0)).round() as i32;
+                if pf > 2 {
+                    cv.fill_rounded_rect_grad(pil_x, seal_b - pf, pil_x + sc(4, scale).max(3), seal_b, 2.0, pal.accent2, pal.accent3, 255, false);
                 }
+
+                let left_r = pil_x - sc(10, scale);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "時刻 · SAKURA" }, mk_rect(pad, sc(14, scale), left_r, sc(30, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), left_r, sc(80, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(pad, sc(84, scale), left_r, sc(85, scale), pal.border, 130);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(88, scale), left_r, h - sc(14, scale)), pal.text_sec, 238, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
             } else if pal.manga {
+                // Comic Strip Clock: jagged action badge + oversized ink time + right speech-bubble seconds callout
                 let pw = w - sc(5, scale).max(4);
-                let badge_r = sc(96, scale);
-                cv.fill_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale), pal.accent, 255);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "NOW!!" }, mk_rect(sc(14, scale), sc(12, scale), badge_r, sc(30, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(pw - sc(64, scale), sc(12, scale), pw - sc(14, scale), sc(30, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(18, scale), sc(28, scale), pw - sc(14, scale), sc(82, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.fill_rect(sc(16, scale), sc(85, scale), pw - sc(14, scale), sc(87, scale), Rgb::new(16, 16, 20), 235);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  /  {date_s}"), mk_rect(sc(18, scale), sc(89, scale), pw - sc(14, scale), h - sc(12, scale)), pal.text_sec, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                let ph = h - sc(5, scale).max(4);
+                let badge_r = sc(94, scale);
+                cv.fill_rect(sc(14, scale), sc(11, scale), badge_r, sc(28, scale), pal.accent, 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "NOW!!" }, mk_rect(sc(14, scale), sc(11, scale), badge_r, sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                // Speech-bubble seconds callout on upper right
+                let sb_l = pw - sc(64, scale);
+                let sb_t = sc(12, scale);
+                let sb_r = pw - sc(12, scale);
+                let sb_b = sc(40, scale);
+                cv.fill_rounded_rect(sb_l, sb_t, sb_r, sb_b, sc(10, scale) as f32, Rgb::new(255, 253, 248), 255);
+                cv.stroke_rounded_rect(sb_l, sb_t, sb_r, sb_b, sc(10, scale) as f32, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                cv.draw_triangle((sb_l + sc(8, scale)) as f32, sb_b as f32 - 1.0, (sb_l + sc(18, scale)) as f32, sb_b as f32 - 1.0, (sb_l + sc(4, scale)) as f32, (sb_b + sc(7, scale)) as f32, Rgb::new(14, 14, 18), 255);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(sb_l, sb_t, sb_r, sb_b), pal.accent, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(18, scale), sc(32, scale), sb_l - sc(4, scale), sc(84, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                // Bold black footer strip with cream uppercase date
+                let ft = ph - sc(26, scale);
+                cv.fill_rect(sc(10, scale), ft, pw - sc(4, scale), ph - sc(4, scale), Rgb::new(16, 16, 20), 252);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{day_name}  /  {date_s}"), mk_rect(sc(16, scale), ft, pw - sc(10, scale), ph - sc(4, scale)), Rgb::new(250, 246, 236), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, sc(1, scale), false);
             } else if pal.mecha {
                 let right_w = sc(78, scale);
                 let div_x = w - pad - right_w;
@@ -3530,46 +3757,172 @@ impl WidgetShared {
                 cv.draw_segmented_bar(rx, sc(68, scale), w - pad, sc(76, scale), sec as f32 / 59.0, pal.accent, pal.track, 8);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(rx, sc(80, scale), w - pad, sc(96, scale)), pal.accent3, 240, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
             } else if pal.ghibli {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { day_name }, mk_rect(pad, sc(14, scale), w - pad, sc(30, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(3, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - pad, sc(80, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                // Storybook Sun-Arch Pocket Watch: delicate golden 180° sky-arc over centered serif time + glowing sun bead
+                let arc_cx = w as f32 * 0.5;
+                let arc_cy = sc(84, scale) as f32;
+                let arc_r = sc(68, scale) as f32;
+                let sec_frac = sec as f32 / 59.0;
+                cv.draw_aa_arc(arc_cx, arc_cy, arc_r, 2.2 * scale, 180.0, 180.0, sec_frac, pal.border, 115, pal.accent2, pal.accent);
+                let theta = std::f32::consts::PI * (1.0 - sec_frac);
+                let bx = arc_cx - arc_r * theta.cos();
+                let by = arc_cy - arc_r * theta.sin();
+                cv.draw_aa_circle_fill(bx, by, 5.5 * scale, pal.accent, 65);
+                cv.draw_aa_circle_fill(bx, by, 2.8 * scale, Rgb::new(255, 246, 200), 255);
+
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { day_name }, mk_rect(pad, sc(24, scale), w - pad, sc(38, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad, sc(36, scale), w - pad, sc(82, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
                 let ly = sc(84, scale);
-                cv.fill_rect(sc(40, scale), ly, w / 2 - sc(10, scale), ly + 1, pal.border, 170);
+                cv.fill_rect(sc(34, scale), ly, w / 2 - sc(10, scale), ly + 1, pal.border, 175);
                 cv.draw_diamond(w as f32 * 0.5, ly as f32 + 0.5, 3.0, pal.accent, 255);
-                cv.fill_rect(w / 2 + sc(10, scale), ly, w - sc(40, scale), ly + 1, pal.border, 170);
-                cv.draw_alpha_text(sdc, f.small, &date_s, mk_rect(pad, sc(88, scale), w - pad, h - sc(14, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(w / 2 + sc(10, scale), ly, w - sc(34, scale), ly + 1, pal.border, 175);
+                cv.draw_alpha_text(sdc, f.small, &date_s, mk_rect(pad, sc(88, scale), w - pad, h - sc(14, scale)), pal.text_sec, 242, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
             } else if pal.vapor {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG WIDGET" } else { "CITY POP // 時刻" }, mk_rect(pad, sc(12, scale), w - pad, sc(28, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - sc(74, scale), sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(74, scale), w - pad, sc(94, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                // Retro 80s Outrun Window: title inside Win95 bar + CENTERED horizon time + cruising date over cyan grid
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG.EXE" } else { "CITY_POP.EXE" }, mk_rect(sc(10, scale), sc(3, scale), w - sc(68, scale), sc(20, scale)), Rgb::new(255, 252, 255), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - pad, sc(82, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(3, scale), true);
+                let hy = sc(84, scale);
+                cv.fill_rect(sc(22, scale), hy, w - sc(22, scale), hy + 1, pal.accent2, 180);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{day_name} · {date_s}"), mk_rect(sc(10, scale), sc(88, scale), w - sc(10, scale), h - sc(10, scale)), pal.accent3, 250, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
             } else if pal.summer {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "SUMMER // COAST" }, mk_rect(pad, sc(12, scale), w - sc(68, scale), sc(28, scale)), pal.accent3, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - sc(58, scale), sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), w - pad, h - sc(16, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
+                // Tropical Beach Boarding Pass: left glowing sun dial + dashed tear line + right postcard date & time
+                let dial_cx = sc(54, scale) as f32;
+                let dial_cy = sc(56, scale) as f32;
+                let dial_r = sc(24, scale) as f32;
+                cv.draw_aa_circle_fill(dial_cx, dial_cy, dial_r * 0.72, pal.accent3, 185);
+                cv.draw_aa_circle_fill(dial_cx, dial_cy, dial_r * 0.45, Rgb::new(255, 246, 200), 220);
+                cv.draw_aa_ring(dial_cx as i32, dial_cy as i32, (dial_r * 2.25) as i32, 3.2 * scale, sec as f32 / 59.0, pal.track, 150, pal.accent, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(sc(18, scale), sc(84, scale), sc(90, scale), sc(100, scale)), pal.accent3, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+
+                // Vertical dashed postcard tear perforation
+                let dash_x = sc(100, scale);
+                let mut dy = sc(14, scale);
+                while dy < h - sc(26, scale) {
+                    cv.fill_rect(dash_x, dy, dash_x + 1, (dy + sc(5, scale)).min(h - sc(26, scale)), pal.accent3, 120);
+                    dy += sc(9, scale);
+                }
+
+                let rx = sc(114, scale);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG PASS" } else { "COASTAL PASS" }, mk_rect(rx, sc(12, scale), w - pad, sc(26, scale)), pal.accent3, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(rx, sc(26, scale), w - pad, sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name} · {date_s}"), mk_rect(rx, sc(74, scale), w - pad, sc(94, scale)), pal.text_sec, 248, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
             } else if pal.minecraft {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "[DRAG]" } else { "DAY // OVERWORLD" }, mk_rect(pad, sc(18, scale), w - pad, sc(32, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad, sc(32, scale), w - pad, sc(76, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name} · {date_s}"), mk_rect(pad, sc(76, scale), w - pad, sc(94, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
-                cv.draw_segmented_bar(pad, h - sc(17, scale), w - pad, h - sc(10, scale), sec as f32 / 59.0, pal.accent, pal.track, 18);
+                // Overworld HUD: pixel sky-clock header + recessed 3D dark inventory time slot + green XP level bar
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "[DRAG]" } else { "OVERWORLD" }, mk_rect(pad, sc(16, scale), w / 2, sc(30, scale)), pal.accent, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                // Pixel sun square icon + day label top-right
+                let sun_sz = sc(10, scale);
+                let sx = w - pad - sun_sz;
+                let sy = sc(18, scale);
+                cv.fill_rect(sx, sy, sx + sun_sz, sy + sun_sz, pal.accent3, 255);
+                cv.fill_rect(sx + 2, sy + 2, sx + sun_sz - 2, sy + sun_sz - 2, Rgb::new(255, 250, 196), 255);
+                cv.draw_alpha_text(sdc, f.badge, short_day(day_name, khmer), mk_rect(w / 2, sc(16, scale), sx - sc(6, scale), sc(30, scale)), pal.accent3, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                // Recessed 3D inventory slot holding centered time
+                let sl_t = sc(33, scale);
+                let sl_b = sc(80, scale);
+                cv.fill_rect(pad, sl_t, w - pad, sl_b, Rgb::new(20, 19, 18), 245);
+                cv.fill_rect(pad, sl_t, w - pad, sl_t + 2, Rgb::new(10, 10, 10), 250);
+                cv.fill_rect(pad, sl_t, pad + 2, sl_b, Rgb::new(10, 10, 10), 250);
+                cv.fill_rect(pad, sl_b - 2, w - pad, sl_b, Rgb::new(112, 110, 104), 220);
+                cv.fill_rect(w - pad - 2, sl_t, w - pad, sl_b, Rgb::new(112, 110, 104), 220);
+                cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad + sc(6, scale), sl_t, w - pad - sc(6, scale), sl_b), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+
+                // Date + XP Level number + pixel XP bar at bottom
+                cv.draw_alpha_text(sdc, f.badge, &date_s, mk_rect(pad, sc(83, scale), w - sc(68, scale), sc(98, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("XP {:02}", sec), khmer), mk_rect(w - sc(74, scale), sc(83, scale), w - pad, sc(98, scale)), pal.accent, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_pixel_cell_bar(pad, h - sc(17, scale), w - pad, h - sc(9, scale), sec as f32 / 59.0, pal.accent, Rgb::new(188, 255, 136), pal.track, 16);
             } else if pal.y2k {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "CHROME // Y2K" }, mk_rect(pad, sc(12, scale), w - sc(58, scale), sc(28, scale)), pal.accent2, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - sc(46, scale), sc(80, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(80, scale), w - pad, h - sc(14, scale)), pal.text_sec, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                // 2000s MP3 Player Capsule: recessed glowing icy-blue pill LCD left + metallic chrome bubble seconds right
+                let lcd_l = sc(16, scale);
+                let lcd_t = sc(20, scale);
+                let lcd_r = w - sc(86, scale);
+                let lcd_b = h - sc(20, scale);
+                let lcd_rad = sc(16, scale) as f32;
+                cv.fill_rounded_rect_grad(lcd_l, lcd_t, lcd_r, lcd_b, lcd_rad, Rgb::new(10, 26, 46), Rgb::new(18, 46, 74), 235, false);
+                cv.stroke_rounded_rect(lcd_l, lcd_t, lcd_r, lcd_b, lcd_rad, 1.3, pal.accent, pal.accent3, 210);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(lcd_l + sc(8, scale), lcd_t + sc(4, scale), lcd_r - sc(8, scale), lcd_t + sc(54, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                cv.draw_alpha_text(sdc, f.badge, &format!("{} · {date_s}", short_day(day_name, khmer)), mk_rect(lcd_l + sc(8, scale), lcd_b - sc(24, scale), lcd_r - sc(8, scale), lcd_b - sc(6, scale)), pal.accent2, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+
+                // Glossy chrome circular bubble badge on right
+                let bx = w - sc(45, scale);
+                let by = h / 2 + sc(4, scale);
+                let br = sc(28, scale) as f32;
+                cv.draw_aa_circle_fill(bx as f32, by as f32, br, Rgb::new(26, 48, 76), 235);
+                cv.draw_aa_circle_fill(bx as f32, by as f32 - br * 0.35, br * 0.52, Rgb::new(220, 242, 255), 55);
+                cv.draw_aa_ring(bx, by, (br * 2.0) as i32, 3.0 * scale, sec as f32 / 59.0, pal.track, 160, pal.accent2, false);
+                cv.draw_alpha_text(sdc, f.num_sm, &fmt_num(format!(":{:02}", sec), khmer), mk_rect(bx - sc(24, scale), by - sc(16, scale), bx + sc(24, scale), by + sc(6, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(bx - sc(22, scale), by + sc(5, scale), bx + sc(22, scale), by + sc(20, scale)), pal.accent3, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
             } else if pal.pop {
-                let pw = w - sc(5, scale).max(4);
-                cv.fill_rect(sc(14, scale), sc(14, scale), sc(118, scale), sc(32, scale), pal.accent, 255);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "POP TIME!" }, mk_rect(sc(14, scale), sc(14, scale), sc(118, scale), sc(32, scale)), Rgb::new(255, 255, 255), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
-                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(pw - sc(64, scale), sc(14, scale), pw - sc(14, scale), sc(32, scale)), pal.accent2, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.num_xl, &format!("{hh}:{mm}"), mk_rect(sc(16, scale), sc(34, scale), pw - sc(16, scale), sc(86, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.fill_rect(sc(16, scale), sc(90, scale), pw - sc(16, scale), sc(92, scale), pal.border, 255);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(sc(16, scale), sc(94, scale), pw - sc(16, scale), h - sc(12, scale)), pal.text_sec, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                // Warhol Split-Poster: Left hot-pink vertical panel with stacked HH / MM + right yellow/polka comic field
+                let off = sc(6, scale).max(5);
+                let pw = w - off;
+                let ph = h - off;
+                let split_x = sc(108, scale);
+                cv.fill_rect(2, 2, split_x, ph - 2, pal.accent, 255);
+                cv.fill_rect(split_x, 2, split_x + sc(3, scale).max(2), ph - 2, Rgb::new(14, 14, 18), 255);
+                cv.draw_alpha_text(sdc, f.num_xl, &hh, mk_rect(sc(6, scale), sc(10, scale), split_x - sc(6, scale), ph / 2 + sc(4, scale)), Rgb::new(255, 255, 255), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.num_xl, &mm, mk_rect(sc(6, scale), ph / 2 - sc(4, scale), split_x - sc(6, scale), ph - sc(10, scale)), Rgb::new(255, 234, 72), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                // Right comic panel: electric cyan day sticker + bold date + yellow circle seconds stamp
+                let rx = split_x + sc(12, scale);
+                let pill_r = pw - sc(12, scale);
+                cv.fill_rect(rx, sc(14, scale), pill_r, sc(36, scale), pal.accent2, 255);
+                cv.stroke_rounded_rect(rx, sc(14, scale), pill_r, sc(36, scale), 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { day_name }, mk_rect(rx + sc(4, scale), sc(14, scale), pill_r - sc(4, scale), sc(36, scale)), Rgb::new(14, 14, 18), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, sc(1, scale), false);
+
+                cv.draw_alpha_text(sdc, f.title, &date_s, mk_rect(rx, sc(44, scale), pill_r, sc(68, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                // Chunky yellow seconds sticker circle bottom-right + thick progress bar
+                let scx = pill_r - sc(20, scale);
+                let scy = ph - sc(26, scale);
+                let sr = sc(16, scale) as f32;
+                cv.draw_aa_circle_fill(scx as f32, scy as f32, sr, pal.accent3, 255);
+                cv.draw_aa_circle_stroke(scx as f32, scy as f32, sr, 2.0, Rgb::new(14, 14, 18), 255);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}", sec), khmer), mk_rect(scx - sc(16, scale), scy - sc(12, scale), scx + sc(16, scale), scy + sc(12, scale)), Rgb::new(14, 14, 18), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                let bar_r = scx - sc(24, scale);
+                let bt = ph - sc(30, scale);
+                let bb = ph - sc(20, scale);
+                cv.fill_rect(rx, bt, bar_r, bb, Rgb::new(255, 255, 255), 255);
+                let fw = ((bar_r - rx) as f32 * (sec as f32 / 59.0)) as i32;
+                if fw > 2 {
+                    cv.fill_rect(rx, bt, rx + fw, bb, pal.accent, 255);
+                }
+                cv.stroke_rounded_rect(rx, bt, bar_r, bb, 0.0, 1.6, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
             } else if pal.lofi {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "LATE NIGHT · LO-FI" }, mk_rect(pad, sc(12, scale), w - sc(54, scale), sc(26, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(26, scale), w - pad, sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, sc(78, scale), w - pad, h - sc(14, scale)), pal.accent2, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                // Cozy Cassette Tape Clock: tape label strip + twin spindle reels flanking centered serif time
+                let lbl_t = sc(10, scale);
+                let lbl_b = sc(28, scale);
+                cv.fill_rounded_rect(pad, lbl_t, w - pad, lbl_b, sc(6, scale) as f32, Rgb::new(48, 40, 74), 215);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "SIDE A · DRAG" } else { "SIDE A  ·  LO-FI" }, mk_rect(pad + sc(8, scale), lbl_t, w - sc(64, scale), lbl_b), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}s", sec), khmer), mk_rect(w - sc(64, scale), lbl_t, w - pad - sc(8, scale), lbl_b), pal.accent2, 240, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                // Twin cozy cassette spindle rings flanking centered time
+                let r_y = sc(59, scale) as f32;
+                let r_rad = sc(14, scale) as f32;
+                for rx_f in [sc(34, scale) as f32, (w - sc(34, scale)) as f32] {
+                    cv.draw_aa_circle_fill(rx_f, r_y, r_rad, Rgb::new(18, 15, 34), 220);
+                    cv.draw_aa_circle_stroke(rx_f, r_y, r_rad, 1.5, pal.accent, 195);
+                    cv.draw_aa_circle_fill(rx_f, r_y, sc(4, scale) as f32, pal.accent2, 225);
+                }
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(sc(54, scale), sc(32, scale), w - sc(54, scale), sc(84, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+
+                // Lined paper cassette footer
+                let fy = h - sc(26, scale);
+                cv.fill_rect(pad, fy, w - pad, fy + 1, pal.accent, 90);
+                cv.draw_alpha_text(sdc, f.small, &format!("{day_name}  ·  {date_s}"), mk_rect(pad, fy + sc(2, scale), w - pad, h - sc(6, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
             } else if pal.nordic {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { day_name }, mk_rect(pad, sc(14, scale), w - pad, sc(28, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, sc(28, scale), w - pad, sc(78, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.small, &date_s, mk_rect(pad, sc(78, scale), w - pad, h - sc(14, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                // Scandinavian Architectural Grid: two-tone oversized HH : MM + wide breathing room + hairline + 2-col footer
+                let hr_rect = mk_rect(pad, sc(16, scale), w - sc(58, scale), sc(74, scale));
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, hr_rect, pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{:02}", sec), khmer), mk_rect(w - sc(54, scale), sc(24, scale), w - pad, sc(44, scale)), pal.accent, 235, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(w - sc(54, scale), sc(42, scale), w - pad, sc(58, scale)), pal.text_muted, 210, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                // Razor-thin full-width architectural divider + 2-column split footer
+                let ry = sc(78, scale);
+                cv.fill_rect(pad, ry, w - pad, ry + 1, pal.border, 195);
+                let mid = w / 2 - sc(26, scale);
+                cv.fill_rect(mid, ry + sc(6, scale), mid + 1, h - sc(12, scale), pal.border, 145);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { day_name }, mk_rect(pad, ry + sc(5, scale), mid - sc(6, scale), h - sc(8, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &date_s, mk_rect(mid + sc(8, scale), ry + sc(5, scale), w - pad, h - sc(8, scale)), pal.text_sec, 235, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
             } else if pal.retro {
                 // Retro amber CRT clock: inner phosphor screen well + centered > HH:MM:SS + corner rivets
                 let scr_l = sc(14, scale);
@@ -4029,204 +4382,491 @@ impl WidgetShared {
             }
 
             if pal.sakura {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "性能 · DRAG" } else { "性能  //  SYSTEM" }, mk_rect(pad, sc(10, scale), w - pad, sc(24, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
-                let d_ring = sc(62, scale);
-                let cy = sc(62, scale);
-                let left_cx = w / 4 + sc(10, scale);
-                let right_cx = (w * 3) / 4 - sc(10, scale);
-                for (cx, pct, lbl, col) in [
-                    (left_cx, cpu, "CPU".to_string(), pal.accent),
-                    (right_cx, ram, format!("RAM {ram_used:.0}/{ram_total:.0}G"), pal.accent2),
+                // Japanese Shoji Split: left vertical crimson Kanji ribbon + dual folding-fan 180° arcs + pill drive cards
+                let rib_l = sc(14, scale);
+                let rib_r = sc(40, scale);
+                let rib_t = sc(14, scale);
+                let rib_b = h - sc(14, scale);
+                cv.fill_rounded_rect(rib_l, rib_t, rib_r, rib_b, sc(7, scale) as f32, pal.accent3, 235);
+                cv.stroke_rounded_rect(rib_l + 2, rib_t + 2, rib_r - 2, rib_b - 2, sc(5, scale) as f32, 0.9, pal.accent2, pal.accent2, 175);
+                cv.draw_alpha_text(sdc, f.title, "性", mk_rect(rib_l, rib_t + sc(18, scale), rib_r, rib_t + sc(48, scale)), Rgb::new(255, 248, 250), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.title, "能", mk_rect(rib_l, rib_t + sc(52, scale), rib_r, rib_t + sc(82, scale)), pal.accent2, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, "SYS", mk_rect(rib_l, rib_b - sc(26, scale), rib_r, rib_b - sc(8, scale)), Rgb::new(255, 240, 244), 220, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                let content_l = rib_r + sc(14, scale);
+                let content_r = w - pad;
+                let cw = content_r - content_l;
+                let arc_r = sc(34, scale) as f32;
+                let arc_y = sc(78, scale) as f32;
+                let c1x = content_l as f32 + cw as f32 * 0.25;
+                let c2x = content_l as f32 + cw as f32 * 0.75;
+                for (cx, pct, lbl, sub, col_a, col_b) in [
+                    (c1x, cpu, "CPU", String::new(), pal.accent3, pal.accent),
+                    (c2x, ram, "RAM", fmt_num(format!("{ram_used:.0}/{ram_total:.0}G"), khmer), pal.accent, pal.accent2),
                 ] {
-                    cv.draw_aa_ring(cx, cy, d_ring, 5.2 * scale, pct as f32 / 100.0, pal.track, 210, col, false);
-                    cv.draw_alpha_text(sdc, f.body, &format!("{pct}%"), mk_rect(cx - d_ring / 2, cy - sc(10, scale), cx + d_ring / 2, cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(cx - sc(54, scale), cy + d_ring / 2 + sc(2, scale), cx + sc(54, scale), cy + d_ring / 2 + sc(16, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_aa_arc(cx, arc_y, arc_r, 5.2 * scale, 180.0, 180.0, pct as f32 / 100.0, pal.track, 200, col_a, col_b);
+                    cv.draw_alpha_text(sdc, f.num_sm, &fmt_num(format!("{pct}%"), khmer), mk_rect(cx as i32 - sc(36, scale), arc_y as i32 - sc(24, scale), cx as i32 + sc(36, scale), arc_y as i32 - sc(2, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, mk_rect(cx as i32 - sc(36, scale), arc_y as i32 + sc(2, scale), cx as i32 + sc(36, scale), arc_y as i32 + sc(16, scale)), pal.accent, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                    if !sub.is_empty() {
+                        cv.draw_alpha_text(sdc, f.badge, &sub, mk_rect(cx as i32 - sc(46, scale), arc_y as i32 + sc(14, scale), cx as i32 + sc(46, scale), arc_y as i32 + sc(28, scale)), pal.text_sec, 225, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    }
                 }
                 if !drives.is_empty() {
-                    cv.fill_rect(pad, sc(120, scale), w - pad, sc(121, scale), pal.border, 120);
-                    let mut dy = sc(128, scale);
-                    for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                        cv.draw_alpha_text(sdc, f.badge, &format!("{}: STORAGE", d.letter), mk_rect(pad, dy, pad + sc(90, scale), dy + sc(13, scale)), pal.text, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                        cv.draw_alpha_text(sdc, f.badge, &format!("{}  ({} free)", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), mk_rect(pad + sc(86, scale), dy, w - pad, dy + sc(13, scale)), pal.text_sec, 235, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                        cv.fill_rounded_rect(pad, dy + sc(15, scale), w - pad, dy + sc(20, scale), 2.5, pal.track, 200);
-                        let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
+                    let show_n = drives.len().min(2) as i32;
+                    let gap = sc(8, scale);
+                    let card_w = (cw - gap * (show_n - 1)) / show_n.max(1);
+                    let ct = h - sc(54, scale);
+                    let cb = h - sc(14, scale);
+                    for (i, d) in drives.iter().take(2).enumerate() {
+                        let cl = content_l + i as i32 * (card_w + gap);
+                        let cr = cl + card_w;
+                        cv.fill_rounded_rect(cl, ct, cr, cb, sc(8, scale) as f32, pal.surface, 220);
+                        cv.stroke_rounded_rect(cl, ct, cr, cb, sc(8, scale) as f32, 0.9, pal.border, pal.accent2, 145);
+                        cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{}: {}%", d.letter, d.pct), khmer), mk_rect(cl + sc(6, scale), ct + sc(4, scale), cr - sc(6, scale), ct + sc(18, scale)), pal.text, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer), mk_rect(cl + sc(6, scale), ct + sc(17, scale), cr - sc(6, scale), ct + sc(30, scale)), pal.text_sec, 230, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        let bl = cl + sc(6, scale);
+                        let br = cr - sc(6, scale);
+                        cv.fill_rounded_rect(bl, cb - sc(7, scale), br, cb - sc(4, scale), 1.5, pal.track, 190);
+                        let fw = ((br - bl) as f32 * d.pct as f32 / 100.0) as i32;
                         if fw > 2 {
-                            cv.fill_rounded_rect_grad(pad, dy + sc(15, scale), pad + fw, dy + sc(20, scale), 2.5, pal.accent3, pal.accent2, 250, true);
+                            cv.fill_rounded_rect_grad(bl, cb - sc(7, scale), bl + fw, cb - sc(4, scale), 1.5, pal.accent3, pal.accent2, 250, true);
                         }
-                        dy += sc(24, scale);
                     }
                 }
                 return;
             }
 
             if pal.manga {
-                let pw = w - sc(5, scale).max(4);
-                cv.fill_rect(sc(14, scale), sc(10, scale), sc(126, scale), sc(28, scale), pal.accent, 255);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "STATUS!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(126, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
-                    ("CPU".to_string(), format!("{cpu}%"), cpu, pal.accent),
-                    ("RAM".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram, Rgb::new(20, 20, 24)),
-                ];
-                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                    rows.push((format!("{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct, if d.pct >= 85 { pal.accent } else { Rgb::new(20, 20, 24) }));
-                }
-                let mut y = sc(38, scale);
-                for (lbl, val, pct, col) in rows {
-                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(sc(16, scale), y, sc(68, scale), y + sc(14, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(sc(68, scale), y, pw - sc(14, scale), y + sc(14, scale)), pal.text_sec, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.fill_rect(sc(16, scale), y + sc(16, scale), pw - sc(14, scale), y + sc(24, scale), Rgb::new(230, 224, 212), 255);
-                    let fw = ((pw - sc(30, scale)) as f32 * pct as f32 / 100.0) as i32;
+                // 2-Panel Manga Grid: Top dual ink-bordered comic boxes (CPU | RAM) + bottom black-ink drive caption rows
+                let off = sc(5, scale).max(4);
+                let pw = w - off;
+                let left_l = sc(16, scale);
+                let right_r = pw - sc(12, scale);
+                let gap = sc(8, scale);
+                let box_w = (right_r - left_l - gap) / 2;
+                let box_t = sc(12, scale);
+                let box_b = sc(84, scale);
+                for (i, (tag, big, sub, pct, hdr_col)) in [
+                    ("CPU!!", fmt_num(format!("{cpu}%"), khmer), "LOAD".to_string(), cpu, Rgb::new(16, 16, 20)),
+                    ("RAM!!", fmt_num(format!("{ram}%"), khmer), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram, pal.accent),
+                ].into_iter().enumerate() {
+                    let bl = left_l + i as i32 * (box_w + gap);
+                    let br = bl + box_w;
+                    cv.fill_rect(bl, box_t, br, box_b, Rgb::new(255, 253, 248), 255);
+                    cv.fill_rect(bl, box_t, br, box_t + sc(18, scale), hdr_col, 255);
+                    cv.draw_alpha_text(sdc, f.badge, tag, mk_rect(bl + sc(4, scale), box_t, br - sc(4, scale), box_t + sc(18, scale)), Rgb::new(255, 252, 246), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                    cv.draw_alpha_text(sdc, f.time_md, &big, mk_rect(bl + sc(4, scale), box_t + sc(18, scale), br - sc(4, scale), box_b - sc(18, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &sub, mk_rect(bl + sc(4, scale), box_b - sc(20, scale), br - sc(4, scale), box_b - sc(8, scale)), pal.text_sec, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    let fw = ((box_w - 4) as f32 * pct as f32 / 100.0) as i32;
+                    cv.fill_rect(bl + 2, box_b - sc(6, scale), br - 2, box_b - 2, Rgb::new(228, 222, 210), 255);
                     if fw > 2 {
-                        cv.fill_rect(sc(16, scale), y + sc(16, scale), sc(16, scale) + fw, y + sc(24, scale), col, 255);
+                        cv.fill_rect(bl + 2, box_b - sc(6, scale), bl + 2 + fw, box_b - 2, hdr_col, 255);
                     }
-                    cv.stroke_rounded_rect(sc(16, scale), y + sc(16, scale), pw - sc(14, scale), y + sc(24, scale), 0.0, 1.4, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
-                    y += sc(29, scale);
+                    cv.stroke_rounded_rect(bl, box_t, br, box_b, 0.0, 2.0, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                }
+                let mut dy = sc(92, scale);
+                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
+                    cv.fill_rect(left_l, dy, left_l + sc(30, scale), dy + sc(20, scale), Rgb::new(16, 16, 20), 255);
+                    cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(left_l, dy, left_l + sc(30, scale), dy + sc(20, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    let bar_l = left_l + sc(34, scale);
+                    cv.fill_rect(bar_l, dy, right_r, dy + sc(20, scale), Rgb::new(234, 228, 216), 255);
+                    let fw = ((right_r - bar_l) as f32 * d.pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rect(bar_l, dy, bar_l + fw, dy + sc(20, scale), if d.pct >= 85 { pal.accent } else { Rgb::new(34, 34, 42) }, 65);
+                    }
+                    cv.stroke_rounded_rect(left_l, dy, right_r, dy + sc(20, scale), 0.0, 1.5, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{}  ({} free)", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), khmer), mk_rect(bar_l + sc(6, scale), dy, right_r - sc(6, scale), dy + sc(20, scale)), pal.text, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    dy += sc(28, scale);
                 }
                 return;
             }
 
             if pal.mecha {
+                // 2x2 Tactical Cockpit Tile Matrix (recessed modular instrument bays with corner ticks)
                 cv.fill_rect(pad, sc(10, scale), pad + sc(56, scale), sc(24, scale), pal.accent, 255);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "EVA-01" }, mk_rect(pad, sc(10, scale), pad + sc(56, scale), sc(24, scale)), Rgb::new(12, 12, 14), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.badge, "SYSTEM TELEMETRY", mk_rect(pad + sc(64, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
-                    ("CORE_CPU".to_string(), format!("{cpu}%"), cpu, pal.accent),
-                    ("MEM_POOL".to_string(), format!("{ram_used:.1}/{ram_total:.0}G"), ram, pal.accent2),
+                cv.draw_alpha_text(sdc, f.badge, "COCKPIT MATRIX", mk_rect(pad + sc(64, scale), sc(10, scale), w - pad, sc(24, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                let mut tiles: Vec<(String, String, String, u32, Rgb)> = vec![
+                    ("CORE_CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), "SYNC OK".to_string(), cpu, pal.accent),
+                    ("MEM_POOL".to_string(), fmt_num(format!("{ram}%"), khmer), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram, pal.accent2),
                 ];
-                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                    rows.push((format!("DRIVE_{}:", d.letter), format_drive_size(d.used_gb, d.total_gb), d.pct, if d.pct >= 88 { pal.accent } else { pal.accent3 }));
+                for d in drives.iter().take(2) {
+                    tiles.push((
+                        format!("DRIVE_{}:", d.letter),
+                        fmt_num(format!("{}%", d.pct), khmer),
+                        fmt_num(format!("{} FREE", format_gb_short(d.free_gb)), khmer),
+                        d.pct,
+                        if d.pct >= 88 { pal.accent } else { pal.accent3 },
+                    ));
                 }
-                let mut y = sc(34, scale);
-                for (tag, val, pct, col) in rows {
-                    cv.draw_alpha_text(sdc, f.badge, &tag, mk_rect(pad, y, pad + sc(84, scale), y + sc(13, scale)), col, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(pad + sc(84, scale), y, w - pad, y + sc(13, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.draw_segmented_bar(pad, y + sc(15, scale), w - pad, y + sc(22, scale), pct as f32 / 100.0, col, pal.track, 18);
-                    y += sc(28, scale);
+                let gap = sc(8, scale);
+                let tw = (w - pad * 2 - gap) / 2;
+                let th = sc(62, scale);
+                let top0 = sc(32, scale);
+                for (i, (tag, big, sub, pct, col)) in tiles.into_iter().enumerate() {
+                    let col_i = (i % 2) as i32;
+                    let row_i = (i / 2) as i32;
+                    let tl = pad + col_i * (tw + gap);
+                    let tt = top0 + row_i * (th + gap);
+                    let tr = tl + tw;
+                    let tb = tt + th;
+                    cv.fill_rect(tl, tt, tr, tb, Rgb::new(16, 18, 22), 225);
+                    cv.stroke_rounded_rect(tl, tt, tr, tb, 0.0, 1.0, pal.border, pal.border, 185);
+                    // Corner tactical bracket ticks
+                    cv.fill_rect(tl, tt, tl + sc(8, scale), tt + 2, col, 255);
+                    cv.fill_rect(tl, tt, tl + 2, tt + sc(8, scale), col, 255);
+                    cv.draw_alpha_text(sdc, f.badge, &tag, mk_rect(tl + sc(7, scale), tt + sc(4, scale), tr - sc(6, scale), tt + sc(17, scale)), col, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.time_md, &big, mk_rect(tl + sc(7, scale), tt + sc(16, scale), tl + sc(74, scale), tt + sc(46, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &sub, mk_rect(tl + sc(66, scale), tt + sc(24, scale), tr - sc(6, scale), tt + sc(42, scale)), pal.text_sec, 230, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_segmented_bar(tl + sc(7, scale), tb - sc(11, scale), tr - sc(7, scale), tb - sc(5, scale), pct as f32 / 100.0, col, pal.track, 10);
                 }
                 return;
             }
 
             if pal.ghibli {
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { "HEARTH & DRIVES" }, mk_rect(pad, sc(12, scale), w - pad, sc(26, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
-                let d_ring = sc(60, scale);
-                let cy = sc(64, scale);
-                let left_cx = w / 4 + sc(10, scale);
-                let right_cx = (w * 3) / 4 - sc(10, scale);
-                for (cx, pct, lbl, col) in [
-                    (left_cx, cpu, "CPU".to_string(), pal.accent),
-                    (right_cx, ram, format!("RAM {ram_used:.0}/{ram_total:.0}G"), pal.accent2),
+                // Storybook Botanical Ledger: left vertical apothecary glass tubes (CPU & RAM) + right lined parchment drive ledger
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { "HEARTH & DRIVES" }, mk_rect(pad, sc(12, scale), w - pad, sc(26, scale)), pal.accent, 248, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.fill_rect(sc(22, scale), sc(29, scale), w - sc(22, scale), sc(30, scale), pal.border, 130);
+
+                // Left botanical vertical vials
+                let div_x = sc(122, scale);
+                let vial_t = sc(52, scale);
+                let vial_b = h - sc(32, scale);
+                let vial_w = sc(22, scale);
+                for (i, (lbl, pct, col_a, col_b)) in [
+                    ("CPU", cpu, pal.accent, Rgb::new(250, 224, 150)),
+                    ("RAM", ram, pal.accent2, pal.accent),
+                ].into_iter().enumerate() {
+                    let cx = sc(44, scale) + i as i32 * sc(48, scale);
+                    let vl = cx - vial_w / 2;
+                    let vr = cx + vial_w / 2;
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{pct}%"), khmer), mk_rect(cx - sc(24, scale), sc(34, scale), cx + sc(24, scale), sc(49, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.fill_rounded_rect(vl, vial_t, vr, vial_b, vial_w as f32 * 0.45, pal.track, 200);
+                    let fh = ((vial_b - vial_t - 4) as f32 * pct as f32 / 100.0).round() as i32;
+                    if fh > 3 {
+                        cv.fill_rounded_rect_grad(vl + 2, vial_b - 2 - fh, vr - 2, vial_b - 2, vial_w as f32 * 0.4, col_b, col_a, 245, false);
+                    }
+                    cv.stroke_rounded_rect(vl, vial_t, vr, vial_b, vial_w as f32 * 0.45, 1.1, pal.border, pal.accent, 180);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, mk_rect(cx - sc(24, scale), vial_b + sc(4, scale), cx + sc(24, scale), h - sc(12, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                }
+
+                // Vertical gold divider + diamond
+                cv.fill_rect(div_x, sc(38, scale), div_x + 1, h - sc(18, scale), pal.border, 130);
+                cv.draw_diamond(div_x as f32 + 0.5, sc(96, scale) as f32, 2.8 * scale, pal.accent, 230);
+
+                // Right parchment drive & memory ledger
+                let rx = div_x + sc(12, scale);
+                cv.draw_alpha_text(sdc, f.badge, "MEMORY", mk_rect(rx, sc(36, scale), rx + sc(62, scale), sc(50, scale)), pal.text_muted, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), mk_rect(rx + sc(54, scale), sc(36, scale), w - pad, sc(50, scale)), pal.text, 250, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(rx, sc(54, scale), w - pad, sc(55, scale), pal.border, 95);
+
+                let mut dy = sc(64, scale);
+                for d in drives.iter().take(3) {
+                    cv.draw_diamond((rx + sc(3, scale)) as f32, (dy + sc(7, scale)) as f32, 2.3 * scale, pal.accent, 225);
+                    cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(rx + sc(10, scale), dy, rx + sc(34, scale), dy + sc(14, scale)), pal.accent, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer), mk_rect(rx + sc(32, scale), dy, w - pad, dy + sc(14, scale)), pal.text, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.fill_rounded_rect(rx + sc(10, scale), dy + sc(17, scale), w - pad, dy + sc(21, scale), 2.0, pal.track, 195);
+                    let fw = ((w - pad - rx - sc(10, scale)) as f32 * d.pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(rx + sc(10, scale), dy + sc(17, scale), rx + sc(10, scale) + fw, dy + sc(21, scale), 2.0, pal.accent, pal.accent2, 245, true);
+                    }
+                    dy += sc(31, scale);
+                }
+                return;
+            }
+
+            if pal.vapor {
+                // Retro 80s Win95 Arcade Monitor: titlebar header + 3 neon LED score counters + twin synth drive strips above grid
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG.EXE" } else { "SYS_MON.EXE" }, mk_rect(sc(10, scale), sc(3, scale), w - sc(68, scale), sc(20, scale)), Rgb::new(255, 252, 255), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                let d0_pct = drives.first().map(|d| d.pct).unwrap_or(0);
+                let d0_tag = drives.first().map(|d| format!("DSK {}:", d.letter)).unwrap_or_else(|| "DSK".to_string());
+                let gap = sc(8, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                let bt = sc(30, scale);
+                let bb = sc(96, scale);
+                for (i, (lbl, pct, col)) in [
+                    ("CPU".to_string(), cpu, pal.accent),
+                    ("RAM".to_string(), ram, pal.accent2),
+                    (d0_tag, d0_pct, pal.accent3),
+                ].into_iter().enumerate() {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = bl + bw;
+                    cv.fill_rounded_rect(bl, bt, br, bb, 4.0, Rgb::new(14, 6, 30), 215);
+                    cv.stroke_rounded_rect(bl, bt, br, bb, 4.0, 1.2, col, pal.accent2, 215);
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(bl + sc(2, scale), bt + sc(5, scale), br - sc(2, scale), bt + sc(19, scale)), col, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                    cv.draw_alpha_text(sdc, f.time_md, &fmt_num(format!("{pct}%"), khmer), mk_rect(bl + sc(2, scale), bt + sc(19, scale), br - sc(2, scale), bb - sc(12, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    let fw = ((bw - sc(12, scale)) as f32 * pct as f32 / 100.0) as i32;
+                    cv.fill_rect(bl + sc(6, scale), bb - sc(8, scale), br - sc(6, scale), bb - sc(5, scale), pal.track, 180);
+                    if fw > 1 {
+                        cv.fill_rect(bl + sc(6, scale), bb - sc(8, scale), bl + sc(6, scale) + fw, bb - sc(5, scale), col, 255);
+                    }
+                }
+                let mut dy = sc(104, scale);
+                for d in drives.iter().take(2) {
+                    cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(pad, dy, pad + sc(28, scale), dy + sc(14, scale)), pal.accent2, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format_drive_size(d.used_gb, d.total_gb), khmer), mk_rect(pad + sc(28, scale), dy, w - pad, dy + sc(14, scale)), pal.accent3, 250, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    cv.fill_rounded_rect(pad, dy + sc(15, scale), w - pad, dy + sc(20, scale), 2.0, pal.track, 195);
+                    let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(pad, dy + sc(15, scale), pad + fw, dy + sc(20, scale), 2.0, pal.accent, pal.accent2, 255, true);
+                    }
+                    dy += sc(26, scale);
+                }
+                return;
+            }
+
+            if pal.summer {
+                // Coastal Tide Gauges: Dual wide 180° semicircular tide arcs (CPU coral | RAM aqua) + sandy drive pills above waves
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "COASTAL TIDE" }, mk_rect(pad, sc(11, scale), w - pad, sc(25, scale)), pal.accent3, 250, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let arc_r = sc(40, scale) as f32;
+                let arc_y = sc(84, scale) as f32;
+                let c1x = w as f32 * 0.28;
+                let c2x = w as f32 * 0.72;
+                for (cx, pct, lbl, sub, ca, cb) in [
+                    (c1x, cpu, "CPU", String::new(), pal.accent, pal.accent3),
+                    (c2x, ram, "RAM", fmt_num(format!("{ram_used:.0}/{ram_total:.0}G"), khmer), pal.accent2, pal.accent3),
                 ] {
-                    cv.draw_aa_ring(cx, cy, d_ring, 4.8 * scale, pct as f32 / 100.0, pal.track, 210, col, false);
-                    cv.draw_alpha_text(sdc, f.body, &format!("{pct}%"), mk_rect(cx - d_ring / 2, cy - sc(10, scale), cx + d_ring / 2, cy + sc(10, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(cx - sc(54, scale), cy + d_ring / 2 + sc(2, scale), cx + sc(54, scale), cy + d_ring / 2 + sc(16, scale)), pal.text_sec, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_aa_arc(cx, arc_y, arc_r, 6.2 * scale, 180.0, 180.0, pct as f32 / 100.0, pal.track, 185, ca, cb);
+                    cv.draw_alpha_text(sdc, f.time_md, &fmt_num(format!("{pct}%"), khmer), mk_rect(cx as i32 - sc(40, scale), arc_y as i32 - sc(26, scale), cx as i32 + sc(40, scale), arc_y as i32 - sc(1, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, mk_rect(cx as i32 - sc(36, scale), arc_y as i32 + sc(2, scale), cx as i32 + sc(36, scale), arc_y as i32 + sc(16, scale)), ca, 250, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                    if !sub.is_empty() {
+                        cv.draw_alpha_text(sdc, f.badge, &sub, mk_rect(cx as i32 - sc(46, scale), arc_y as i32 + sc(14, scale), cx as i32 + sc(46, scale), arc_y as i32 + sc(27, scale)), pal.text_sec, 235, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    }
                 }
                 if !drives.is_empty() {
-                    cv.fill_rect(pad + sc(8, scale), sc(118, scale), w - pad - sc(8, scale), sc(119, scale), pal.border, 120);
-                    let mut dy = sc(126, scale);
-                    for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                        cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(pad, dy, pad + sc(28, scale), dy + sc(13, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                        cv.draw_alpha_text(sdc, f.badge, &format!("{}  ·  {} free", format_drive_size(d.used_gb, d.total_gb), format_gb_short(d.free_gb)), mk_rect(pad + sc(28, scale), dy, w - pad, dy + sc(13, scale)), pal.text_sec, 240, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                        cv.fill_rounded_rect(pad, dy + sc(15, scale), w - pad, dy + sc(19, scale), 2.0, pal.track, 210);
-                        let fw = ((w - pad * 2) as f32 * d.pct as f32 / 100.0) as i32;
-                        if fw > 2 {
-                            cv.fill_rounded_rect_grad(pad, dy + sc(15, scale), pad + fw, dy + sc(19, scale), 2.0, pal.accent, pal.accent2, 245, true);
-                        }
-                        dy += sc(24, scale);
+                    let show_n = drives.len().min(2) as i32;
+                    let gap = sc(10, scale);
+                    let pw_card = (w - pad * 2 - gap * (show_n - 1)) / show_n.max(1);
+                    let pt = h - sc(50, scale);
+                    let pb = h - sc(22, scale);
+                    for (i, d) in drives.iter().take(2).enumerate() {
+                        let pl = pad + i as i32 * (pw_card + gap);
+                        let pr = pl + pw_card;
+                        cv.fill_rounded_rect(pl, pt, pr, pb, sc(12, scale) as f32, Rgb::new(10, 38, 52), 205);
+                        cv.stroke_rounded_rect(pl, pt, pr, pb, sc(12, scale) as f32, 1.0, pal.accent3, pal.accent2, 165);
+                        cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{}: {} free", d.letter, format_gb_short(d.free_gb)), khmer), mk_rect(pl + sc(6, scale), pt, pr - sc(6, scale), pb), pal.text, 250, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
                     }
                 }
                 return;
             }
 
-            if pal.vapor || pal.summer || pal.minecraft || pal.y2k || pal.pop || pal.lofi || pal.nordic {
-                let is_light = pal.is_light();
-                let pw = if pal.pop { w - sc(5, scale).max(4) } else { w };
-                let top_y = if pal.minecraft { sc(18, scale) } else { sc(11, scale) };
-                let hdr = if self.cfg.edit_mode {
-                    "DRAG"
-                } else if pal.vapor {
-                    "SYS // VAPORWAVE"
-                } else if pal.summer {
-                    "SYS // COAST"
-                } else if pal.minecraft {
-                    "STATUS // CRAFT"
-                } else if pal.y2k {
-                    "SYS // CHROME"
-                } else if pal.pop {
-                    "STATS!!"
-                } else if pal.lofi {
-                    "NIGHT MONITOR"
-                } else {
-                    "SYSTEM"
-                };
-                cv.draw_alpha_text(
-                    sdc,
-                    f.badge,
-                    hdr,
-                    mk_rect(pad, top_y, pw - pad, top_y + sc(14, scale)),
-                    if pal.pop { pal.accent } else if pal.vapor || pal.y2k { pal.accent2 } else { pal.accent },
-                    248,
-                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                    if pal.nordic { sc(2, scale) } else { sc(1, scale) },
-                    false,
-                );
-                let mut rows: Vec<(String, String, u32)> = vec![
-                    ("CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), cpu),
-                    ("RAM".to_string(), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram),
-                ];
-                for d in drives.iter().take(MAX_DISPLAY_DRIVES) {
-                    rows.push((
-                        format!("{}:", d.letter),
-                        fmt_num(format_drive_size(d.used_gb, d.total_gb), khmer),
-                        d.pct,
-                    ));
-                }
-                let mut y = top_y + sc(22, scale);
-                let step = if pal.pop { sc(29, scale) } else if pal.minecraft { sc(28, scale) } else { sc(26, scale) };
-                for (i, (lbl, val, pct)) in rows.into_iter().enumerate() {
-                    let row_col = match i {
-                        0 => pal.accent,
-                        1 => pal.accent2,
-                        _ => if pct >= 88 { pal.accent } else { pal.accent3 },
-                    };
-                    cv.draw_alpha_text(
-                        sdc,
-                        f.badge,
-                        &lbl,
-                        mk_rect(pad, y, pad + sc(52, scale), y + sc(13, scale)),
-                        pal.text,
-                        250,
-                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                        sc(1, scale),
-                        !is_light,
-                    );
-                    cv.draw_alpha_text(
-                        sdc,
-                        f.badge,
-                        &val,
-                        mk_rect(pad + sc(52, scale), y, pw - pad, y + sc(13, scale)),
-                        if is_light { pal.text_sec } else { pal.accent3 },
-                        250,
-                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
-                        0,
-                        !is_light,
-                    );
-                    if pal.segmented {
-                        cv.draw_segmented_bar(pad, y + sc(15, scale), pw - pad, y + sc(22, scale), pct as f32 / 100.0, row_col, pal.track, 16);
-                    } else if pal.pop {
-                        cv.fill_rect(pad, y + sc(15, scale), pw - pad, y + sc(23, scale), pal.track, 255);
-                        let fw = ((pw - pad * 2) as f32 * pct as f32 / 100.0) as i32;
-                        if fw > 2 {
-                            cv.fill_rect(pad, y + sc(15, scale), pad + fw, y + sc(23, scale), row_col, 255);
-                        }
-                        cv.stroke_rounded_rect(pad, y + sc(15, scale), pw - pad, y + sc(23, scale), 0.0, 1.5, pal.border, pal.border, 255);
-                    } else {
-                        cv.fill_rounded_rect(pad, y + sc(15, scale), pw - pad, y + sc(21, scale), 3.0, pal.track, 195);
-                        let fw = ((pw - pad * 2) as f32 * pct as f32 / 100.0) as i32;
-                        if fw > 2 {
-                            cv.fill_rounded_rect_grad(pad, y + sc(15, scale), pad + fw, y + sc(21, scale), 3.0, pal.accent, pal.accent2, 250, true);
+            if pal.minecraft {
+                // Minecraft Health/Armor Pixel Meters + Hotbar Square Inventory Slots for Drives!
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "[DRAG]" } else { "INVENTORY // STATS" }, mk_rect(pad, sc(16, scale), w - pad, sc(30, scale)), pal.accent, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                // Row 1: CPU crimson Heart-bar cells
+                let y1 = sc(34, scale);
+                cv.draw_alpha_text(sdc, f.badge, "HP / CPU", mk_rect(pad, y1, pad + sc(90, scale), y1 + sc(13, scale)), Rgb::new(255, 96, 96), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{cpu}%"), khmer), mk_rect(w - sc(74, scale), y1, w - pad, y1 + sc(13, scale)), pal.text, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_pixel_cell_bar(pad, y1 + sc(15, scale), w - pad, y1 + sc(26, scale), cpu as f32 / 100.0, Rgb::new(224, 54, 54), Rgb::new(255, 162, 162), pal.track, 10);
+
+                // Row 2: RAM diamond-cyan Armor-bar cells
+                let y2 = sc(66, scale);
+                cv.draw_alpha_text(sdc, f.badge, "ARMOR / RAM", mk_rect(pad, y2, pad + sc(110, scale), y2 + sc(13, scale)), pal.accent2, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), mk_rect(w - sc(108, scale), y2, w - pad, y2 + sc(13, scale)), pal.accent3, 255, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_pixel_cell_bar(pad, y2 + sc(15, scale), w - pad, y2 + sc(26, scale), ram as f32 / 100.0, pal.accent2, Rgb::new(196, 255, 250), pal.track, 10);
+
+                // Bottom Hotbar: 3D Recessed Square Inventory Slots with Item-Durability Bars
+                let slot_t = sc(104, scale);
+                let slot_b = h - sc(12, scale);
+                let show_n = drives.len().clamp(2, 4) as i32;
+                let gap = sc(6, scale);
+                let slot_w = (w - pad * 2 - gap * (show_n - 1)) / show_n;
+                for i in 0..show_n {
+                    let sl = pad + i * (slot_w + gap);
+                    let sr = sl + slot_w;
+                    cv.fill_rect(sl, slot_t, sr, slot_b, Rgb::new(22, 21, 20), 245);
+                    cv.fill_rect(sl, slot_t, sr, slot_t + 2, Rgb::new(10, 10, 10), 255);
+                    cv.fill_rect(sl, slot_t, sl + 2, slot_b, Rgb::new(10, 10, 10), 255);
+                    cv.fill_rect(sl, slot_b - 2, sr, slot_b, Rgb::new(122, 120, 114), 220);
+                    cv.fill_rect(sr - 2, slot_t, sr, slot_b, Rgb::new(122, 120, 114), 220);
+                    if let Some(d) = drives.get(i as usize) {
+                        cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(sl + sc(5, scale), slot_t + sc(4, scale), sr - sc(5, scale), slot_t + sc(17, scale)), pal.accent3, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.draw_alpha_text(sdc, f.num_sm, &fmt_num(format!("{}%", d.pct), khmer), mk_rect(sl + sc(4, scale), slot_t + sc(16, scale), sr - sc(4, scale), slot_b - sc(22, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        cv.draw_alpha_text(sdc, f.badge, &fmt_num(format_gb_short(d.free_gb), khmer), mk_rect(sl + sc(4, scale), slot_b - sc(23, scale), sr - sc(4, scale), slot_b - sc(11, scale)), pal.text_sec, 235, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                        // Minecraft item durability bar along slot bottom
+                        let dl = sl + sc(6, scale);
+                        let dr = sr - sc(6, scale);
+                        cv.fill_rect(dl, slot_b - sc(8, scale), dr, slot_b - sc(5, scale), Rgb::new(8, 8, 8), 255);
+                        let dur_col = if d.pct >= 85 { Rgb::new(240, 72, 62) } else if d.pct >= 65 { pal.accent3 } else { pal.accent };
+                        let fw = ((dr - dl) as f32 * d.pct as f32 / 100.0) as i32;
+                        if fw > 1 {
+                            cv.fill_rect(dl, slot_b - sc(8, scale), dl + fw, slot_b - sc(5, scale), dur_col, 255);
                         }
                     }
+                }
+                return;
+            }
+
+            if pal.y2k {
+                // Y2K Liquid-Chrome Pod: Left vertical glossy glass tubes (CPU | RAM) + Right translucent chrome drive pills
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG" } else { "CHROME // MATRIX" }, mk_rect(sc(18, scale), sc(10, scale), w - sc(56, scale), sc(24, scale)), pal.accent2, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+
+                let tube_t = sc(44, scale);
+                let tube_b = h - sc(28, scale);
+                let tube_w = sc(24, scale);
+                for (i, (lbl, pct, ca, cb)) in [
+                    ("CPU", cpu, pal.accent2, pal.accent),
+                    ("RAM", ram, pal.accent3, pal.accent2),
+                ].into_iter().enumerate() {
+                    let cx = sc(42, scale) + i as i32 * sc(48, scale);
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{pct}%"), khmer), mk_rect(cx - sc(24, scale), sc(27, scale), cx + sc(24, scale), sc(42, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+                    cv.draw_glossy_vbar(cx - tube_w / 2, tube_t, cx + tube_w / 2, tube_b, pct as f32 / 100.0, ca, cb, pal.track);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, mk_rect(cx - sc(24, scale), tube_b + sc(4, scale), cx + sc(24, scale), h - sc(10, scale)), pal.accent3, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                }
+
+                // Right stacked glossy chrome pill pods
+                let rx = sc(124, scale);
+                let rr = w - sc(18, scale);
+                let mut py = sc(32, scale);
+                let mut pods: Vec<(String, String, u32, Rgb)> = vec![(
+                    "MEM".to_string(),
+                    fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer),
+                    ram,
+                    pal.accent,
+                )];
+                for d in drives.iter().take(2) {
+                    pods.push((
+                        format!("{}:", d.letter),
+                        fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer),
+                        d.pct,
+                        pal.accent2,
+                    ));
+                }
+                for (tag, val, pct, col) in pods {
+                    let pb = py + sc(34, scale);
+                    cv.fill_rounded_rect(rx, py, rr, pb, sc(14, scale) as f32, Rgb::new(16, 32, 54), 215);
+                    cv.stroke_rounded_rect(rx, py, rr, pb, sc(14, scale) as f32, 1.1, pal.accent3, col, 185);
+                    cv.draw_alpha_text(sdc, f.badge, &tag, mk_rect(rx + sc(10, scale), py + sc(4, scale), rx + sc(52, scale), py + sc(18, scale)), col, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(rx + sc(48, scale), py + sc(4, scale), rr - sc(10, scale), py + sc(18, scale)), pal.text, 250, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    let bl = rx + sc(10, scale);
+                    let br = rr - sc(10, scale);
+                    cv.fill_rounded_rect(bl, pb - sc(10, scale), br, pb - sc(5, scale), 2.5, pal.track, 190);
+                    let fw = ((br - bl) as f32 * pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(bl, pb - sc(10, scale), bl + fw, pb - sc(5, scale), 2.5, pal.accent2, pal.accent3, 255, true);
+                    }
+                    py += sc(40, scale);
+                }
+                return;
+            }
+
+            if pal.pop {
+                // Warhol 2x2 Color-Block Grid: 4 vibrant color-blocked quadrants with thick black borders & giant bold %
+                let off = sc(6, scale).max(5);
+                let pw = w - off;
+                let ph = h - off;
+                let pad_p = sc(10, scale);
+                let gap = sc(6, scale);
+                let qw = (pw - pad_p * 2 - gap) / 2;
+                let qh = (ph - pad_p * 2 - gap) / 2;
+                let d0 = drives.first();
+                let d1 = drives.get(1);
+                let quads: [(String, String, String, u32, Rgb, Rgb); 4] = [
+                    ("CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), "LOAD".to_string(), cpu, pal.accent, Rgb::new(255, 255, 255)),
+                    ("RAM".to_string(), fmt_num(format!("{ram}%"), khmer), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram, pal.accent2, Rgb::new(14, 14, 18)),
+                    (
+                        d0.map(|d| format!("DRIVE {}:", d.letter)).unwrap_or_else(|| "C:".to_string()),
+                        fmt_num(format!("{}%", d0.map(|d| d.pct).unwrap_or(0)), khmer),
+                        d0.map(|d| fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer)).unwrap_or_default(),
+                        d0.map(|d| d.pct).unwrap_or(0),
+                        Rgb::new(255, 232, 74),
+                        Rgb::new(14, 14, 18),
+                    ),
+                    (
+                        d1.map(|d| format!("DRIVE {}:", d.letter)).unwrap_or_else(|| "D:".to_string()),
+                        fmt_num(format!("{}%", d1.map(|d| d.pct).unwrap_or(0)), khmer),
+                        d1.map(|d| fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer)).unwrap_or_default(),
+                        d1.map(|d| d.pct).unwrap_or(0),
+                        Rgb::new(255, 255, 255),
+                        Rgb::new(14, 14, 18),
+                    ),
+                ];
+                for (i, (lbl, big, sub, pct, qbg, fg)) in quads.into_iter().enumerate() {
+                    let ql = pad_p + (i % 2) as i32 * (qw + gap);
+                    let qt = pad_p + (i / 2) as i32 * (qh + gap);
+                    let qr = ql + qw;
+                    let qb = qt + qh;
+                    cv.fill_rect(ql, qt, qr, qb, qbg, 255);
+                    cv.stroke_rounded_rect(ql, qt, qr, qb, 0.0, 2.2, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(ql + sc(7, scale), qt + sc(5, scale), qr - sc(6, scale), qt + sc(18, scale)), fg, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                    cv.draw_alpha_text(sdc, f.time_md, &big, mk_rect(ql + sc(6, scale), qt + sc(18, scale), qr - sc(6, scale), qb - sc(22, scale)), fg, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &sub, mk_rect(ql + sc(6, scale), qb - sc(24, scale), qr - sc(6, scale), qb - sc(11, scale)), fg, 230, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    let bl = ql + sc(7, scale);
+                    let br = qr - sc(7, scale);
+                    cv.fill_rect(bl, qb - sc(9, scale), br, qb - sc(4, scale), Rgb::new(14, 14, 18), 70);
+                    let fw = ((br - bl) as f32 * pct as f32 / 100.0) as i32;
+                    if fw > 2 {
+                        cv.fill_rect(bl, qb - sc(9, scale), bl + fw, qb - sc(4, scale), Rgb::new(14, 14, 18), 235);
+                    }
+                }
+                return;
+            }
+
+            if pal.lofi {
+                // Cozy Analog Studio Mixer: cassette header + horizontal fader tracks with glowing circular mixer knobs
+                cv.fill_rounded_rect(pad, sc(10, scale), w - pad, sc(27, scale), sc(6, scale) as f32, Rgb::new(48, 40, 74), 215);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "MIXER · DRAG" } else { "STUDIO MIXER  ·  LO-FI" }, mk_rect(pad + sc(8, scale), sc(10, scale), w - pad - sc(8, scale), sc(27, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+
+                let mut rows: Vec<(String, String, u32, Rgb)> = vec![
+                    ("CH1 CPU".to_string(), fmt_num(format!("{cpu}%"), khmer), cpu, pal.accent),
+                    ("CH2 RAM".to_string(), fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), ram, pal.accent2),
+                ];
+                for (idx, d) in drives.iter().take(MAX_DISPLAY_DRIVES).enumerate() {
+                    rows.push((
+                        format!("CH{} {}:", idx + 3, d.letter),
+                        fmt_num(format_drive_size(d.used_gb, d.total_gb), khmer),
+                        d.pct,
+                        if d.pct >= 88 { pal.accent } else { pal.accent3 },
+                    ));
+                }
+                let mut y = sc(35, scale);
+                let step = sc(28, scale);
+                for (lbl, val, pct, col) in rows {
+                    cv.draw_alpha_text(sdc, f.badge, &lbl, mk_rect(pad, y, pad + sc(78, scale), y + sc(13, scale)), pal.text, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &val, mk_rect(pad + sc(78, scale), y, w - pad, y + sc(13, scale)), pal.accent3, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_fader_bar(pad + sc(4, scale), y + sc(15, scale), w - pad - sc(4, scale), y + sc(25, scale), pct as f32 / 100.0, col, pal.track, pal.text, scale);
                     y += step;
+                }
+                return;
+            }
+
+            if pal.nordic {
+                // Scandinavian Architectural 2-Column Editorial Sheet: big understated CPU/RAM left | hairline | crisp drive ledger right
+                let mid = sc(134, scale);
+                cv.fill_rect(mid, sc(14, scale), mid + 1, h - sc(14, scale), pal.border, 175);
+
+                // Left top: CPU
+                cv.draw_alpha_text(sdc, f.badge, "CPU", mk_rect(pad, sc(14, scale), mid - sc(10, scale), sc(28, scale)), pal.accent, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.time_md, &fmt_num(format!("{cpu}%"), khmer), mk_rect(pad, sc(28, scale), mid - sc(10, scale), sc(60, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.fill_rect(pad, sc(65, scale), mid - sc(14, scale), sc(67, scale), pal.track, 180);
+                let cw = ((mid - sc(14, scale) - pad) as f32 * cpu as f32 / 100.0) as i32;
+                if cw > 1 {
+                    cv.fill_rect(pad, sc(65, scale), pad + cw, sc(67, scale), pal.accent, 245);
+                }
+
+                // Left horizontal divider + bottom RAM
+                cv.fill_rect(pad, sc(79, scale), mid - sc(14, scale), sc(80, scale), pal.border, 140);
+                cv.draw_alpha_text(sdc, f.badge, "RAM", mk_rect(pad, sc(86, scale), mid - sc(10, scale), sc(100, scale)), pal.accent2, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.time_md, &fmt_num(format!("{ram}%"), khmer), mk_rect(pad, sc(100, scale), mid - sc(10, scale), sc(130, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{ram_used:.1}/{ram_total:.0}G"), khmer), mk_rect(pad, sc(132, scale), mid - sc(10, scale), h - sc(12, scale)), pal.text_muted, 230, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
+                // Right column: Scandinavian Storage Table
+                let rx = mid + sc(14, scale);
+                cv.draw_alpha_text(sdc, f.badge, "STORAGE", mk_rect(rx, sc(14, scale), w - pad, sc(28, scale)), pal.text_muted, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let mut dy = sc(36, scale);
+                for d in drives.iter().take(3) {
+                    cv.fill_rect(rx, dy + sc(4, scale), rx + sc(4, scale), dy + sc(10, scale), pal.accent, 235);
+                    cv.draw_alpha_text(sdc, f.badge, &format!("{}:", d.letter), mk_rect(rx + sc(8, scale), dy, rx + sc(34, scale), dy + sc(14, scale)), pal.text, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.draw_alpha_text(sdc, f.badge, &fmt_num(format!("{} free", format_gb_short(d.free_gb)), khmer), mk_rect(rx + sc(32, scale), dy, w - pad, dy + sc(14, scale)), pal.text_sec, 235, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    cv.fill_rect(rx, dy + sc(18, scale), w - pad, dy + sc(21, scale), pal.track, 185);
+                    let fw = ((w - pad - rx) as f32 * d.pct as f32 / 100.0) as i32;
+                    if fw > 1 {
+                        cv.fill_rect(rx, dy + sc(18, scale), rx + fw, dy + sc(21, scale), pal.accent2, 240);
+                    }
+                    dy += sc(36, scale);
                 }
                 return;
             }
@@ -4890,42 +5530,75 @@ impl WidgetShared {
                 return;
             }
 
-            if pal.sakura || pal.ghibli || pal.vapor {
-                let top_lbl = if self.cfg.edit_mode {
-                    "DRAG MEDIA"
-                } else if pal.sakura {
-                    "音楽  //  NOW PLAYING"
-                } else if pal.ghibli {
-                    "MELODY"
-                } else {
-                    "CITY POP // AUDIO"
-                };
+            if pal.sakura {
+                // Japanese Shoji Music Plaque: left crimson kanji ribbon + centered track + blossom stem + bottom controls
+                let rib_l = sc(14, scale);
+                let rib_r = sc(38, scale);
+                cv.fill_rounded_rect(rib_l, sc(14, scale), rib_r, h - sc(14, scale), sc(6, scale) as f32, pal.accent3, 235);
+                cv.draw_alpha_text(sdc, f.title, "音", mk_rect(rib_l, sc(22, scale), rib_r, sc(52, scale)), Rgb::new(255, 248, 250), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.title, "楽", mk_rect(rib_l, sc(56, scale), rib_r, sc(86, scale)), pal.accent2, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+
                 let txt_l = if let Some(ref photo) = thumb_photo {
-                    let art_sz = sc(66, scale);
+                    let art_sz = sc(58, scale);
+                    let art_l = rib_r + sc(10, scale);
+                    let art_t = sc(16, scale);
+                    cv.blit_pbgra_cover(photo, art_l, art_t, art_l + art_sz, art_t + art_sz, sc(8, scale) as f32);
+                    cv.stroke_rounded_rect(art_l, art_t, art_l + art_sz, art_t + art_sz, sc(8, scale) as f32, 1.0, pal.border, pal.accent2, 175);
+                    art_l + art_sz + sc(10, scale)
+                } else {
+                    rib_r + sc(12, scale)
+                };
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(16, scale), w - pad, sc(40, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(38, scale), w - pad, sc(58, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+
+                let bar_l = rib_r + sc(12, scale);
+                let bt = sc(68, scale);
+                cv.fill_rounded_rect(bar_l, bt, w - pad, bt + sc(4, scale), 2.0, pal.track, 200);
+                let fw = ((w - pad - bar_l) as f32 * prog) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect_grad(bar_l, bt, bar_l + fw, bt + sc(4, scale), 2.0, pal.accent3, pal.accent2, 255, true);
+                }
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(bar_l, sc(80, scale), w - sc(136, scale), h - sc(12, scale)), pal.accent, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let pill_w = sc(108, scale);
+                let pill_l = w - pad - pill_w;
+                let pill_t = sc(80, scale);
+                let pill_b = h - sc(12, scale);
+                cv.fill_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(12, scale) as f32, pal.surface, 230);
+                cv.stroke_rounded_rect(pill_l, pill_t, pill_l + pill_w, pill_b, sc(12, scale) as f32, 1.0, pal.border, pal.accent2, 160);
+                let bw = pill_w / 3;
+                for (i, cmd) in [MediaCommand::Previous, MediaCommand::TogglePlayPause, MediaCommand::Next].into_iter().enumerate() {
+                    let br = mk_rect(pill_l + i as i32 * bw, pill_t, pill_l + (i as i32 + 1) * bw, pill_b);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { pal.accent } else { pal.text });
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                return;
+            }
+
+            if pal.ghibli {
+                // Storybook Music Box: centered serif title + bottom centered gold emblem controls
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(62, scale);
                     let art_t = (h - art_sz) / 2;
-                    let art_r = if pal.vapor { sc(4, scale) as f32 } else { sc(9, scale) as f32 };
-                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, art_r);
-                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, art_r, 1.2, pal.border, pal.accent, 175);
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, sc(10, scale) as f32);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, sc(10, scale) as f32, 1.2, pal.border, pal.accent, 190);
                     pad + art_sz + sc(12, scale)
                 } else {
                     pad
                 };
-                cv.draw_alpha_text(sdc, f.badge, top_lbl, mk_rect(txt_l, sc(12, scale), w - sc(134, scale), sc(26, scale)), if pal.vapor { pal.accent2 } else { pal.accent }, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
-                let txt_r = w - sc(138, scale);
-                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(32, scale), txt_r, sc(56, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
-                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(56, scale), txt_r, sc(76, scale)), pal.text_sec, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.vapor);
-                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(txt_l, sc(82, scale), txt_r, h - sc(14, scale)), pal.accent3, 235, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { "— MELODY —" }, mk_rect(txt_l, sc(11, scale), w - pad, sc(25, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(26, scale), w - pad, sc(48, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(47, scale), w - pad, sc(65, scale)), pal.text_sec, 235, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
 
-                let play_cx = w - sc(68, scale);
-                let play_cy = h / 2;
-                let ring_d = sc(58, scale);
-                cv.draw_aa_ring(play_cx, play_cy, ring_d, 4.0 * scale, prog, pal.track, 200, pal.accent2, false);
-                cv.draw_aa_circle_fill(play_cx as f32, play_cy as f32, sc(20, scale) as f32, pal.accent, 240);
-                let play_r = mk_rect(play_cx - sc(20, scale), play_cy - sc(20, scale), play_cx + sc(20, scale), play_cy + sc(20, scale));
-                let glyph_fg = if pal.accent.luminance() > 145.0 { Rgb::new(22, 16, 20) } else { Rgb::new(250, 252, 255) };
-                cv.draw_media_glyph(play_r, MediaCommand::TogglePlayPause, snap.is_playing, glyph_fg);
-                let prev_r = mk_rect(play_cx - sc(58, scale), play_cy - sc(16, scale), play_cx - sc(32, scale), play_cy + sc(16, scale));
-                let next_r = mk_rect(play_cx + sc(32, scale), play_cy - sc(16, scale), play_cx + sc(58, scale), play_cy + sc(16, scale));
+                let mid_x = (txt_l + w - pad) / 2;
+                let cy = sc(84, scale);
+                let play_r = mk_rect(mid_x - sc(16, scale), cy - sc(16, scale), mid_x + sc(16, scale), cy + sc(16, scale));
+                cv.draw_aa_circle_fill(mid_x as f32, cy as f32, sc(15, scale) as f32, pal.accent, 240);
+                cv.draw_aa_circle_stroke(mid_x as f32, cy as f32, sc(18, scale) as f32, 1.0, pal.border, 170);
+                cv.draw_media_glyph(play_r, MediaCommand::TogglePlayPause, snap.is_playing, Rgb::new(16, 30, 26));
+                let prev_r = mk_rect(mid_x - sc(50, scale), cy - sc(14, scale), mid_x - sc(24, scale), cy + sc(14, scale));
+                let next_r = mk_rect(mid_x + sc(24, scale), cy - sc(14, scale), mid_x + sc(50, scale), cy + sc(14, scale));
                 cv.draw_media_glyph(prev_r, MediaCommand::Previous, snap.is_playing, pal.text);
                 cv.draw_media_glyph(next_r, MediaCommand::Next, snap.is_playing, pal.text);
                 if !self.cfg.edit_mode {
@@ -4933,10 +5606,108 @@ impl WidgetShared {
                     self.media_hits.push(MediaHit { rect: play_r, cmd: MediaCommand::TogglePlayPause });
                     self.media_hits.push(MediaHit { rect: next_r, cmd: MediaCommand::Next });
                 }
+                let by = h - sc(13, scale);
+                cv.fill_rounded_rect(txt_l + sc(8, scale), by, w - pad - sc(8, scale), by + 3, 1.5, pal.track, 195);
+                let fw = ((w - pad - txt_l - sc(16, scale)) as f32 * prog) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect_grad(txt_l + sc(8, scale), by, txt_l + sc(8, scale) + fw, by + 3, 1.5, pal.accent, pal.accent2, 250, true);
+                }
                 return;
             }
 
-            if pal.manga || pal.pop {
+            if pal.vapor {
+                // Retro 80s Win95 Synth Player: titlebar AUDIO.EXE + recessed neon screen + bottom arcade transport
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG.EXE" } else { "AUDIO.EXE" }, mk_rect(sc(10, scale), sc(3, scale), w - sc(68, scale), sc(20, scale)), Rgb::new(255, 252, 255), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(48, scale);
+                    let art_t = sc(28, scale);
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, 2.0);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, 2.0, 1.2, pal.accent, pal.accent2, 210);
+                    pad + art_sz + sc(10, scale)
+                } else {
+                    pad
+                };
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(28, scale), w - sc(112, scale), sc(50, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(50, scale), w - sc(112, scale), sc(68, scale)), pal.accent3, 245, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, true);
+                cv.draw_alpha_text(sdc, f.badge, &time_txt, mk_rect(w - sc(112, scale), sc(30, scale), w - pad, sc(48, scale)), pal.accent2, 245, DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, true);
+
+                let bar_t = sc(78, scale);
+                cv.fill_rect(pad, bar_t, w - pad, bar_t + sc(4, scale), pal.track, 200);
+                let fw = ((w - pad * 2) as f32 * prog) as i32;
+                if fw > 2 {
+                    cv.fill_rounded_rect_grad(pad, bar_t, pad + fw, bar_t + sc(4, scale), 1.0, pal.accent, pal.accent2, 255, true);
+                }
+                let btn_t = sc(88, scale);
+                let btn_b = h - sc(10, scale);
+                let gap = sc(8, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                for (i, cmd) in [MediaCommand::Previous, MediaCommand::TogglePlayPause, MediaCommand::Next].into_iter().enumerate() {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, if i == 1 { pal.accent } else { Rgb::new(22, 10, 44) }, 235);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, 3.0, 1.1, pal.accent2, pal.accent, 210);
+                    cv.draw_media_glyph(br, cmd, snap.is_playing, Rgb::new(255, 252, 255));
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                return;
+            }
+
+            if pal.pop {
+                // Warhol Split-Block Deck: left hot-pink panel with big circular sticker Play + right Ben-Day info & cyan bar
+                let off = sc(6, scale).max(5);
+                let pw = w - off;
+                let ph = h - off;
+                let split_x = sc(106, scale);
+                cv.fill_rect(2, 2, split_x, ph - 2, pal.accent, 255);
+                cv.fill_rect(split_x, 2, split_x + sc(3, scale).max(2), ph - 2, Rgb::new(14, 14, 18), 255);
+
+                let play_cx = split_x / 2;
+                let play_cy = ph / 2 - sc(10, scale);
+                let pr = sc(20, scale) as f32;
+                cv.draw_aa_circle_fill(play_cx as f32, play_cy as f32, pr, pal.accent3, 255);
+                cv.draw_aa_circle_stroke(play_cx as f32, play_cy as f32, pr, 2.2, Rgb::new(14, 14, 18), 255);
+                let play_r = mk_rect(play_cx - sc(20, scale), play_cy - sc(20, scale), play_cx + sc(20, scale), play_cy + sc(20, scale));
+                cv.draw_media_glyph(play_r, MediaCommand::TogglePlayPause, snap.is_playing, Rgb::new(14, 14, 18));
+                let prev_r = mk_rect(sc(10, scale), ph - sc(32, scale), split_x / 2 - sc(4, scale), ph - sc(8, scale));
+                let next_r = mk_rect(split_x / 2 + sc(4, scale), ph - sc(32, scale), split_x - sc(10, scale), ph - sc(8, scale));
+                for (r, cmd) in [(prev_r, MediaCommand::Previous), (next_r, MediaCommand::Next)] {
+                    cv.fill_rect(r.left, r.top, r.right, r.bottom, Rgb::new(255, 255, 255), 255);
+                    cv.stroke_rounded_rect(r.left, r.top, r.right, r.bottom, 0.0, 1.6, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    cv.draw_media_glyph(r, cmd, snap.is_playing, Rgb::new(14, 14, 18));
+                }
+                if !self.cfg.edit_mode {
+                    self.media_hits.push(MediaHit { rect: prev_r, cmd: MediaCommand::Previous });
+                    self.media_hits.push(MediaHit { rect: play_r, cmd: MediaCommand::TogglePlayPause });
+                    self.media_hits.push(MediaHit { rect: next_r, cmd: MediaCommand::Next });
+                }
+
+                let rx = split_x + sc(12, scale);
+                let rr = pw - sc(12, scale);
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(48, scale);
+                    cv.blit_pbgra_cover(photo, rx, sc(14, scale), rx + art_sz, sc(14, scale) + art_sz, 0.0);
+                    cv.stroke_rounded_rect(rx, sc(14, scale), rx + art_sz, sc(14, scale) + art_sz, 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                    rx + art_sz + sc(10, scale)
+                } else {
+                    rx
+                };
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { "NOW PLAYING!" }, mk_rect(txt_l, sc(12, scale), rr, sc(28, scale)), pal.accent, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, sc(28, scale), rr, sc(52, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, sc(52, scale), rr, sc(70, scale)), pal.text_sec, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                let bt = ph - sc(26, scale);
+                let bb = ph - sc(15, scale);
+                cv.fill_rect(rx, bt, rr, bb, Rgb::new(255, 255, 255), 255);
+                let fw = ((rr - rx) as f32 * prog) as i32;
+                if fw > 2 {
+                    cv.fill_rect(rx, bt, rx + fw, bb, pal.accent2, 255);
+                }
+                cv.stroke_rounded_rect(rx, bt, rr, bb, 0.0, 1.6, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                return;
+            }
+
+            if pal.manga {
                 let pw = w - sc(5, scale).max(4);
                 cv.fill_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale), pal.accent, 255);
                 cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else if pal.pop { "PLAY!" } else { "BGM!!" }, mk_rect(sc(14, scale), sc(10, scale), sc(118, scale), sc(28, scale)), Rgb::new(255, 252, 246), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
@@ -5208,6 +5979,92 @@ impl WidgetShared {
                     }
                 }
                 cv.draw_segmented_bar(pad, h - sc(20, scale), w - pad, h - sc(13, scale), prog, pal.accent, pal.track, 24);
+                return;
+            }
+
+            if pal.summer || pal.minecraft || pal.y2k || pal.lofi || pal.nordic {
+                // Distinct skin-native Media decks for Summer, Minecraft, Y2K, Lo-Fi, Nordic
+                let txt_l = if let Some(ref photo) = thumb_photo {
+                    let art_sz = sc(58, scale);
+                    let art_t = if pal.minecraft { sc(22, scale) } else { (h - art_sz) / 2 };
+                    let art_r = if pal.minecraft { 0.0 } else if pal.y2k || pal.summer { art_sz as f32 * 0.5 } else { sc(8, scale) as f32 };
+                    cv.blit_pbgra_cover(photo, pad, art_t, pad + art_sz, art_t + art_sz, art_r);
+                    cv.stroke_rounded_rect(pad, art_t, pad + art_sz, art_t + art_sz, art_r, 1.4, pal.border, pal.accent, 210);
+                    pad + art_sz + sc(12, scale)
+                } else if pal.minecraft {
+                    let sl = pad;
+                    let st = sc(24, scale);
+                    let sz = sc(54, scale);
+                    cv.fill_rect(sl, st, sl + sz, st + sz, Rgb::new(18, 17, 16), 245);
+                    cv.stroke_rounded_rect(sl, st, sl + sz, st + sz, 0.0, 1.4, Rgb::new(112, 110, 104), Rgb::new(12, 12, 12), 230);
+                    let dcx = (sl + sz / 2) as f32;
+                    let dcy = (st + sz / 2) as f32;
+                    cv.draw_aa_circle_fill(dcx, dcy, sc(17, scale) as f32, Rgb::new(28, 30, 34), 255);
+                    cv.draw_aa_circle_stroke(dcx, dcy, sc(17, scale) as f32, 1.6, pal.accent, 240);
+                    cv.draw_aa_circle_fill(dcx, dcy, sc(6, scale) as f32, pal.accent2, 255);
+                    sl + sz + sc(12, scale)
+                } else {
+                    pad
+                };
+                let top_y = if pal.minecraft { sc(16, scale) } else { sc(10, scale) };
+                let hdr = if self.cfg.edit_mode {
+                    "DRAG"
+                } else if pal.summer {
+                    "BEACH RADIO"
+                } else if pal.minecraft {
+                    "JUKEBOX"
+                } else if pal.y2k {
+                    "MP3 // Y2K"
+                } else if pal.lofi {
+                    "TAPE DECK · LO-FI"
+                } else {
+                    "AUDIO"
+                };
+                let ctrl_w = sc(104, scale);
+                let txt_r = w - pad - ctrl_w - sc(6, scale);
+                cv.draw_alpha_text(sdc, f.badge, hdr, mk_rect(txt_l, top_y, txt_r, top_y + sc(14, scale)), pal.accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                cv.draw_alpha_text(sdc, f.title, title, mk_rect(txt_l, top_y + sc(16, scale), txt_r, top_y + sc(40, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, pal.summer || pal.y2k);
+                cv.draw_alpha_text(sdc, f.small, sub, mk_rect(txt_l, top_y + sc(40, scale), txt_r, top_y + sc(58, scale)), pal.text_sec, 238, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+
+                let cx0 = w - pad - ctrl_w;
+                let bt = top_y + sc(18, scale);
+                let bb = bt + sc(32, scale);
+                let bw = sc(30, scale);
+                let icon_on_accent = if pal.accent.luminance() > 145.0 { Rgb::new(14, 16, 22) } else { Rgb::new(250, 252, 255) };
+                for (i, cmd) in [MediaCommand::Previous, MediaCommand::TogglePlayPause, MediaCommand::Next].into_iter().enumerate() {
+                    let bl = cx0 + i as i32 * (bw + sc(6, scale));
+                    let br = mk_rect(bl, bt, bl + bw, bb);
+                    let rad = if pal.minecraft { 0.0 } else if pal.y2k || pal.summer || pal.lofi || pal.nordic { sc(15, scale) as f32 } else { sc(8, scale) as f32 };
+                    if pal.nordic {
+                        cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, if i == 1 { 1.6 } else { 1.0 }, if i == 1 { pal.accent } else { pal.border }, pal.accent2, 230);
+                        cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { pal.accent } else { pal.text });
+                    } else {
+                        cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, rad, if i == 1 { pal.accent } else { pal.surface }, 240);
+                        cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, 1.1, if pal.y2k { pal.accent3 } else { pal.border }, pal.accent2, 200);
+                        cv.draw_media_glyph(br, cmd, snap.is_playing, if i == 1 { icon_on_accent } else { pal.text });
+                    }
+                    if !self.cfg.edit_mode {
+                        self.media_hits.push(MediaHit { rect: br, cmd });
+                    }
+                }
+                let bar_y = h - sc(22, scale);
+                if pal.minecraft {
+                    cv.draw_pixel_cell_bar(pad, bar_y, w - pad, bar_y + sc(8, scale), prog, pal.accent, Rgb::new(188, 255, 136), pal.track, 18);
+                } else if pal.lofi {
+                    cv.draw_fader_bar(pad, bar_y, w - pad, bar_y + sc(10, scale), prog, pal.accent, pal.track, pal.text, scale);
+                } else if pal.nordic {
+                    cv.fill_rect(pad, bar_y + sc(4, scale), w - pad, bar_y + sc(6, scale), pal.track, 185);
+                    let fw = ((w - pad * 2) as f32 * prog) as i32;
+                    if fw > 1 {
+                        cv.fill_rect(pad, bar_y + sc(4, scale), pad + fw, bar_y + sc(6, scale), pal.accent, 250);
+                    }
+                } else {
+                    cv.fill_rounded_rect(pad, bar_y + sc(2, scale), w - pad, bar_y + sc(7, scale), 3.0, pal.track, 195);
+                    let fw = ((w - pad * 2) as f32 * prog) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(pad, bar_y + sc(2, scale), pad + fw, bar_y + sc(7, scale), 3.0, pal.accent, pal.accent2, 255, true);
+                    }
+                }
                 return;
             }
 
@@ -5624,7 +6481,122 @@ impl WidgetShared {
                 return;
             }
 
-            if pal.sakura || pal.ghibli || pal.vapor {
+            if pal.ghibli || pal.summer {
+                // Semicircular 180° Arch Countdown (Golden Sun-Arch for Ghibli, Coral Tide-Arch for Summer)
+                let hdr = if self.cfg.edit_mode {
+                    "DRAG TIMER"
+                } else if pal.ghibli {
+                    "— QUIET FOCUS —"
+                } else {
+                    "COASTAL TIMER"
+                };
+                cv.draw_alpha_text(sdc, f.badge, hdr, mk_rect(pad, sc(12, scale), w - pad, sc(26, scale)), if pal.summer { pal.accent3 } else { pal.accent }, 248, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                let arc_cx = w as f32 * 0.5;
+                let arc_cy = sc(104, scale) as f32;
+                let arc_r = sc(62, scale) as f32;
+                cv.draw_aa_arc(arc_cx, arc_cy, arc_r, 6.5 * scale, 180.0, 180.0, done_frac, pal.track, 195, accent, pal.accent2);
+                cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad, sc(54, scale), w - pad, sc(98, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, pal.summer);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(pad, sc(98, scale), w - pad, sc(114, scale)), accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+
+                let btn_t = sc(124, scale);
+                let btn_b = h - sc(22, scale);
+                let gap = sc(6, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                for (i, (lbl, act, hi)) in [
+                    (start_lbl, DeskAction::PomodoroStartPause, true),
+                    ("Reset", DeskAction::PomodoroReset, false),
+                    (if is_break { "Focus" } else { "Break" }, DeskAction::PomodoroMode(!is_break), false),
+                ].into_iter().enumerate() {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    let rad = sc(12, scale) as f32;
+                    cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, rad, if hi { accent } else { pal.surface }, 235);
+                    cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, 1.0, if hi { accent } else { pal.border }, pal.accent2, 185);
+                    cv.draw_alpha_text(sdc, f.badge, lbl, br, if hi { on_accent } else { pal.text }, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    if !self.cfg.edit_mode {
+                        self.pomo_hits.push(RectHit { rect: br, action: act });
+                    }
+                }
+                return;
+            }
+
+            if pal.vapor || pal.minecraft || pal.y2k || pal.lofi || pal.nordic {
+                // Skin-native Pomodoros (Win95 Synth, Minecraft XP Slot, Y2K LCD Pill, Lo-Fi Tape Fader, Nordic Grid)
+                if pal.vapor {
+                    cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG.EXE" } else { "FOCUS.EXE" }, mk_rect(sc(10, scale), sc(3, scale), w - sc(68, scale), sc(20, scale)), Rgb::new(255, 252, 255), 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                } else {
+                    let hdr = if self.cfg.edit_mode {
+                        "DRAG TIMER"
+                    } else if pal.minecraft {
+                        "FOCUS // XP"
+                    } else if pal.y2k {
+                        "TIMER // Y2K"
+                    } else if pal.lofi {
+                        "SIDE B · FOCUS"
+                    } else {
+                        "POMODORO"
+                    };
+                    cv.draw_alpha_text(sdc, f.badge, hdr, mk_rect(pad, if pal.minecraft { sc(16, scale) } else { sc(12, scale) }, w - pad, if pal.minecraft { sc(30, scale) } else { sc(26, scale) }), accent, 250, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
+                }
+
+                let box_t = sc(34, scale);
+                let box_b = sc(96, scale);
+                if pal.minecraft {
+                    cv.fill_rect(pad, box_t, w - pad, box_b, Rgb::new(20, 19, 18), 245);
+                    cv.stroke_rounded_rect(pad, box_t, w - pad, box_b, 0.0, 1.4, Rgb::new(112, 110, 104), Rgb::new(10, 10, 10), 235);
+                } else if pal.y2k {
+                    cv.fill_rounded_rect_grad(pad, box_t, w - pad, box_b, sc(18, scale) as f32, Rgb::new(10, 26, 46), Rgb::new(18, 46, 74), 235, false);
+                    cv.stroke_rounded_rect(pad, box_t, w - pad, box_b, sc(18, scale) as f32, 1.3, pal.accent, pal.accent3, 210);
+                }
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(pad, box_t, w - pad, box_b - sc(12, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), pal.vapor || pal.y2k);
+                cv.draw_alpha_text(sdc, f.badge, mode_lbl, mk_rect(pad, box_b - sc(18, scale), w - pad, box_b), accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+
+                let bar_y = sc(106, scale);
+                if pal.minecraft {
+                    cv.draw_pixel_cell_bar(pad, bar_y, w - pad, bar_y + sc(9, scale), done_frac, accent, Rgb::new(188, 255, 136), pal.track, 14);
+                } else if pal.lofi {
+                    cv.draw_fader_bar(pad, bar_y, w - pad, bar_y + sc(10, scale), done_frac, accent, pal.track, pal.text, scale);
+                } else if pal.nordic {
+                    cv.fill_rect(pad, bar_y + sc(4, scale), w - pad, bar_y + sc(6, scale), pal.track, 190);
+                    let fw = ((w - pad * 2) as f32 * done_frac) as i32;
+                    if fw > 1 {
+                        cv.fill_rect(pad, bar_y + sc(4, scale), pad + fw, bar_y + sc(6, scale), accent, 250);
+                    }
+                } else {
+                    cv.fill_rounded_rect(pad, bar_y + sc(2, scale), w - pad, bar_y + sc(8, scale), 3.0, pal.track, 195);
+                    let fw = ((w - pad * 2) as f32 * done_frac) as i32;
+                    if fw > 2 {
+                        cv.fill_rounded_rect_grad(pad, bar_y + sc(2, scale), pad + fw, bar_y + sc(8, scale), 3.0, accent, pal.accent2, 255, true);
+                    }
+                }
+
+                let btn_t = sc(128, scale);
+                let btn_b = h - sc(16, scale);
+                let gap = sc(6, scale);
+                let bw = (w - pad * 2 - gap * 2) / 3;
+                let rad = if pal.minecraft || pal.vapor { 2.0 } else if pal.y2k || pal.lofi { sc(14, scale) as f32 } else { sc(5, scale) as f32 };
+                for (i, (lbl, act, hi)) in [
+                    (start_lbl, DeskAction::PomodoroStartPause, true),
+                    ("Reset", DeskAction::PomodoroReset, false),
+                    (if is_break { "Focus" } else { "Break" }, DeskAction::PomodoroMode(!is_break), false),
+                ].into_iter().enumerate() {
+                    let bl = pad + i as i32 * (bw + gap);
+                    let br = mk_rect(bl, btn_t, bl + bw, btn_b);
+                    if pal.nordic && !hi {
+                        cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, 1.0, pal.border, pal.border, 200);
+                    } else {
+                        cv.fill_rounded_rect(br.left, br.top, br.right, br.bottom, rad, if hi { accent } else { pal.surface }, 240);
+                        cv.stroke_rounded_rect(br.left, br.top, br.right, br.bottom, rad, 1.1, if hi { accent } else { pal.border }, pal.accent2, 200);
+                    }
+                    cv.draw_alpha_text(sdc, f.badge, lbl, br, if hi { on_accent } else { pal.text }, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                    if !self.cfg.edit_mode {
+                        self.pomo_hits.push(RectHit { rect: br, action: act });
+                    }
+                }
+                return;
+            }
+
+            if pal.sakura {
                 let r_cx = sc(68, scale);
                 let r_cy = h / 2 + sc(2, scale);
                 let r_d = sc(96, scale);
