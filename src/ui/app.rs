@@ -1336,38 +1336,79 @@ impl OxideWallApp {
 
         ui.add_space(12.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let wide = ui.available_width() >= 820.0;
-            if wide {
-                ui.columns(2, |cols| {
-                    if self.render_widgets_preview(&mut cols[0]) {
+        egui::ScrollArea::vertical()
+            .id_salt("widgets_scroll")
+            .show(ui, |ui| {
+                let total_w = ui.available_width();
+                let gap = 12.0_f32;
+                let wide = total_w >= 880.0;
+                if wide {
+                    let col_w = ((total_w - gap) * 0.5).floor();
+                    // Top row: Layout Preview | Presets + Global Skin
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(col_w);
+                                ui.set_max_width(col_w);
+                                if self.render_widgets_preview(ui) {
+                                    reset_positions = true;
+                                    changed = true;
+                                }
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(col_w);
+                                ui.set_max_width(col_w);
+                                let (c, r) = self.render_widgets_presets_and_skin(ui);
+                                changed |= c;
+                                reset_positions |= r;
+                            },
+                        );
+                    });
+                    ui.add_space(12.0);
+                    // Bottom row: Display widgets | Interactive & Dock widgets
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(col_w);
+                                ui.set_max_width(col_w);
+                                changed |= self.render_widgets_display_cards(ui);
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(col_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(col_w);
+                                ui.set_max_width(col_w);
+                                changed |= self.render_widgets_interactive_cards(ui);
+                            },
+                        );
+                    });
+                } else {
+                    if self.render_widgets_preview(ui) {
                         reset_positions = true;
                         changed = true;
                     }
-                    let (c, r) = self.render_widgets_presets_and_skin(&mut cols[1]);
+                    ui.add_space(10.0);
+                    let (c, r) = self.render_widgets_presets_and_skin(ui);
                     changed |= c;
                     reset_positions |= r;
-                });
-                ui.add_space(10.0);
-                ui.columns(2, |cols| {
-                    changed |= self.render_widgets_display_cards(&mut cols[0]);
-                    changed |= self.render_widgets_interactive_cards(&mut cols[1]);
-                });
-            } else {
-                if self.render_widgets_preview(ui) {
-                    reset_positions = true;
-                    changed = true;
+                    ui.add_space(10.0);
+                    changed |= self.render_widgets_display_cards(ui);
+                    ui.add_space(10.0);
+                    changed |= self.render_widgets_interactive_cards(ui);
                 }
-                ui.add_space(10.0);
-                let (c, r) = self.render_widgets_presets_and_skin(ui);
-                changed |= c;
-                reset_positions |= r;
-                ui.add_space(10.0);
-                changed |= self.render_widgets_display_cards(ui);
-                ui.add_space(10.0);
-                changed |= self.render_widgets_interactive_cards(ui);
-            }
-        });
+            });
 
         if toggle_edit {
             self.toggle_widget_edit_mode();
@@ -1556,17 +1597,17 @@ impl OxideWallApp {
                 .inner_margin(Margin::same(14.0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Skin style").color(TEXT_PRIMARY).strong());
-                        ui.add_space(6.0);
-                        for &style in WidgetStyle::ALL {
-                            if chip(ui, self.config.widgets.style == style, style.label()).clicked()
-                            {
-                                self.config.widgets.style = style;
-                                changed = true;
-                            }
+                ui.label(RichText::new("Skin style").color(TEXT_PRIMARY).strong());
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for &style in WidgetStyle::ALL {
+                        if chip(ui, self.config.widgets.style == style, style.label()).clicked() {
+                            self.config.widgets.style = style;
+                            changed = true;
                         }
-                    });
+                    }
+                });
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Accent").color(TEXT_SECONDARY).small());
@@ -1826,7 +1867,7 @@ impl OxideWallApp {
                         changed = true;
                     }
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         let thumb_on = self.config.widgets.media_show_thumbnail;
                         if toggle_switch(ui, &mut self.config.widgets.media_show_thumbnail)
                             .changed()
@@ -1842,7 +1883,9 @@ impl OxideWallApp {
                             .color(TEXT_SECONDARY)
                             .small(),
                         );
-                        ui.add_space(10.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
                         if widget_style_combo(
                             ui,
                             "media_style",
@@ -1915,7 +1958,9 @@ impl OxideWallApp {
                                 changed = true;
                             }
                         }
-                        ui.add_space(6.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
                         if widget_style_combo(
                             ui,
                             "vis_style",
@@ -2074,7 +2119,9 @@ impl OxideWallApp {
                                 changed = true;
                             }
                         }
-                        ui.add_space(6.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
                         if widget_style_combo(
                             ui,
                             "dock_style",
@@ -2305,10 +2352,13 @@ impl OxideWallApp {
                         }
                     });
                     if let Some(ref p) = self.config.widgets.photo_path {
-                        ui.label(
-                            RichText::new(p.to_string_lossy().as_ref())
-                                .color(TEXT_MUTED)
-                                .small(),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(p.to_string_lossy().as_ref())
+                                    .color(TEXT_MUTED)
+                                    .small(),
+                            )
+                            .truncate(),
                         );
                     }
                     if widget_deep_customize(
@@ -2532,7 +2582,7 @@ impl OxideWallApp {
 
                     ui.separator();
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Active tab").color(TEXT_SECONDARY).small());
                         for (idx, lbl) in [(0u8, "Notes"), (1, "To-Do"), (2, "Focus")] {
                             if chip(ui, self.config.widgets.desk_tab == idx, lbl).clicked() {
@@ -2540,28 +2590,27 @@ impl OxideWallApp {
                                 changed = true;
                             }
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut self.config.widgets.break_minutes)
-                                        .range(1..=60)
-                                        .suffix("m break"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut self.config.widgets.pomodoro_minutes)
-                                        .range(1..=180)
-                                        .suffix("m focus"),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.widgets.pomodoro_minutes)
+                                    .range(1..=180)
+                                    .suffix("m focus"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.widgets.break_minutes)
+                                    .range(1..=60)
+                                    .suffix("m break"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     });
 
                     ui.add_space(8.0);
@@ -4494,28 +4543,9 @@ fn widget_style_combo(
                 if ui.selectable_value(value, None, "Use global skin").changed() {
                     changed = true;
                 }
-                for st in [
-                    WidgetStyle::Obsidian,
-                    WidgetStyle::Mond,
-                    WidgetStyle::Robik,
-                    WidgetStyle::Minimal,
-                    WidgetStyle::Cyber,
-                    WidgetStyle::Retro,
-                    WidgetStyle::Neon,
-                    WidgetStyle::Sakura,
-                    WidgetStyle::Manga,
-                    WidgetStyle::Mecha,
-                    WidgetStyle::Ghibli,
-                    WidgetStyle::Vapor,
-                    WidgetStyle::Summer,
-                    WidgetStyle::Minecraft,
-                    WidgetStyle::Y2K,
-                    WidgetStyle::Pop,
-                    WidgetStyle::LoFi,
-                    WidgetStyle::Nordic,
-                ] {
+                for &st in WidgetStyle::ALL {
                     if ui
-                        .selectable_value(value, Some(st), widget_style_name(st))
+                        .selectable_value(value, Some(st), st.label())
                         .changed()
                     {
                         changed = true;
@@ -4629,17 +4659,37 @@ fn chip(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
     } else {
         (BG_HEADER, BORDER_DEFAULT, TEXT_SECONDARY)
     };
-    let resp = egui::Frame::none()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(R_CONTROL))
-        .inner_margin(Margin::symmetric(10.0, 4.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).color(fg).small());
-        })
-        .response
-        .interact(egui::Sense::click());
-    if resp.hovered() {
+    let font = egui::FontId::proportional(11.5_f32);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, fg);
+    let pad = Vec2::new(10.0, 4.5);
+    let size = Vec2::new(galley.size().x + pad.x * 2.0, galley.size().y + pad.y * 2.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let fill = if active {
+        if hovered { ACCENT_HOVER } else { bg }
+    } else if hovered {
+        BG_HOVER
+    } else {
+        bg
+    };
+    let stroke_col = if active {
+        border
+    } else if hovered {
+        BORDER_STRONG
+    } else {
+        border
+    };
+    p.rect_filled(rect, Rounding::same(R_CONTROL), fill);
+    p.rect_stroke(rect, Rounding::same(R_CONTROL), Stroke::new(1.0_f32, stroke_col));
+    let text_pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    p.galley(text_pos, galley, fg);
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -4827,14 +4877,16 @@ fn taskbar_appearance_controls(ui: &mut egui::Ui, app: &mut TaskbarAppearance) -
             }
         });
         ui.add_space(6.0);
-        let mut op = app.opacity as i32;
-        if ui
-            .add(egui::Slider::new(&mut op, 0..=255).text("Opacity"))
-            .changed()
-        {
-            app.opacity = op as u8;
-            changed = true;
-        }
+        let mut op_pct = ((app.opacity as f32 / 255.0) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Opacity").color(TEXT_MUTED).small());
+            if percent_slider(ui, &mut op_pct, 0, 100, false).changed() {
+                app.opacity = ((op_pct.clamp(0, 100) as f32 / 100.0) * 255.0).round() as u8;
+                changed = true;
+            }
+        });
     }
     changed
 }
@@ -4909,17 +4961,21 @@ fn setting_row_toggle(
     value: &mut bool,
 ) -> bool {
     let mut changed = false;
-    let text_max_w = (ui.available_width() - 48.0).max(110.0);
-    ui.horizontal(|ui| {
+    let total_w = ui.available_width();
+    let toggle_reserve = 46.0_f32;
+    let text_w = (total_w - toggle_reserve).max(90.0);
+    ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(text_max_w, 0.0),
+            Vec2::new(text_w, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
+                ui.set_max_width(text_w);
                 ui.add(egui::Label::new(RichText::new(title).color(TEXT_PRIMARY).strong()).wrap());
                 ui.add(egui::Label::new(RichText::new(description).color(TEXT_MUTED).small()).wrap());
             },
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.add_space(2.0);
             if toggle_switch(ui, value).changed() {
                 changed = true;
             }
