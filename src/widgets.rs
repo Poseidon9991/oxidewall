@@ -1228,17 +1228,19 @@ unsafe fn build_fonts(
     };
     let is_tall_khmer = matches!(font_override, Some(WidgetFont::MoolBoran | WidgetFont::DaunPenh));
     let is_mool = matches!(font_override, Some(WidgetFont::MoolBoran));
-    let kh_boost = if is_tall_khmer { 1.42_f32 } else { 1.0_f32 };
-    let hs = |px: i32| sc(px, scale * kh_boost);
+    let kh_disp_boost = if is_tall_khmer { 1.24_f32 } else { 1.0_f32 };
+    let kh_ui_boost = if is_tall_khmer { 1.42_f32 } else { 1.0_f32 };
+    let hd = |px: i32| sc(px, scale * kh_disp_boost);
+    let hs = |px: i32| sc(px, scale * kh_ui_boost);
     let sm_weight = if is_mool { FW_NORMAL.0 as i32 } else { FW_BOLD.0 as i32 };
     let semi_weight = if is_mool { FW_NORMAL.0 as i32 } else { FW_SEMIBOLD.0 as i32 };
     let badge_px = if is_mool { 11 } else { 10 };
     Fonts {
-        hero: create_ui_font(face, hs(32), display_weight, aa_only),
-        num_xl: create_ui_font(time_face, hs(xl_px), time_weight, aa_only),
-        time_lg: create_ui_font(time_face, hs(38), time_weight, aa_only),
-        time_lg_light: create_ui_font(time_face, hs(38), FW_LIGHT.0 as i32, aa_only),
-        time_md: create_ui_font(time_face, hs(26), display_weight, aa_only),
+        hero: create_ui_font(face, hd(32), display_weight, aa_only),
+        num_xl: create_ui_font(time_face, hd(xl_px), time_weight, aa_only),
+        time_lg: create_ui_font(time_face, hd(38), time_weight, aa_only),
+        time_lg_light: create_ui_font(time_face, hd(38), FW_LIGHT.0 as i32, aa_only),
+        time_md: create_ui_font(time_face, hd(26), display_weight, aa_only),
         num_sm: create_ui_font(body_face, hs(19), sm_weight, aa_only),
         title: create_ui_font(body_face, hs(15), semi_weight, aa_only),
         body: create_ui_font(body_face, hs(13), FW_NORMAL.0 as i32, aa_only),
@@ -2286,12 +2288,13 @@ impl RgbaCanvas {
             return;
         }
         let has_khmer = contains_khmer(text);
+        let has_cjk = text.chars().any(|c| ('\u{3040}'..='\u{9FFF}').contains(&c));
         let old_bmp = SelectObject(scratch_dc, HGDIOBJ(dib.0));
         let old_f = SelectObject(scratch_dc, HGDIOBJ(font.0));
-        // Auto-fallback to Leelawadee UI when drawing Khmer on non-Khmer skin fonts,
-        // and disable extra letter-spacing so Uniscribe keeps Khmer coeng/vowels intact.
+        // Auto-fallback to Leelawadee UI when drawing Khmer on non-Khmer skin fonts
+        // (and Yu Gothic UI for CJK kanji/kana on Khmer fonts), keeping coeng/vowels intact.
         let mut temp_kh_font: Option<HFONT> = None;
-        if has_khmer {
+        if has_khmer || has_cjk {
             let mut face_buf = [0u16; 64];
             let face_len = GetTextFaceW(scratch_dc, Some(&mut face_buf));
             let cur_face = if face_len > 0 {
@@ -2301,7 +2304,14 @@ impl RgbaCanvas {
             } else {
                 String::new()
             };
-            if !is_khmer_face(&cur_face) {
+            let swap_to = if has_khmer && !is_khmer_face(&cur_face) {
+                Some("Leelawadee UI")
+            } else if !has_khmer && has_cjk && is_khmer_face(&cur_face) {
+                Some("Yu Gothic UI")
+            } else {
+                None
+            };
+            if let Some(target_face) = swap_to {
                 let mut lf = LOGFONTW::default();
                 if GetObjectW(
                     HGDIOBJ(font.0),
@@ -2309,10 +2319,10 @@ impl RgbaCanvas {
                     Some(&mut lf as *mut LOGFONTW as *mut _),
                 ) > 0
                 {
-                    let kh_wide = to_wide("Leelawadee UI");
-                    let n = kh_wide.len().min(lf.lfFaceName.len());
+                    let wide_face = to_wide(target_face);
+                    let n = wide_face.len().min(lf.lfFaceName.len());
                     lf.lfFaceName = [0u16; 32];
-                    lf.lfFaceName[..n].copy_from_slice(&kh_wide[..n]);
+                    lf.lfFaceName[..n].copy_from_slice(&wide_face[..n]);
                     let kh_h = CreateFontIndirectW(&lf);
                     if !kh_h.is_invalid() {
                         SelectObject(scratch_dc, HGDIOBJ(kh_h.0));
@@ -3244,21 +3254,29 @@ impl WidgetShared {
             cv.fill_rect(w - 3, 0, w, h, Rgb::new(14, 14, 14), 250);
             cv.stroke_rounded_rect(3, 3, w - 3, h - 3, 0.0, 1.2, Rgb::new(66, 62, 58), Rgb::new(26, 24, 22), 235);
         } else if pal.y2k {
-            // 2000s Liquid Chrome MP3 Capsule: super-rounded pill shell + glossy top dome + starbursts
+            // 2000s Liquid Chrome MP3 Capsule: super-rounded pill shell + smooth fading glass dome + starbursts
             let rad = sc(24, scale).min(h / 2 - 2) as f32;
             cv.fill_rounded_rect_grad(0, 0, w, h, rad, pal.bg, pal.bg2, 248, false);
-            // Glossy Frutiger/Y2K upper glass dome sheen
-            cv.fill_rounded_rect_grad(
-                sc(6, scale),
-                sc(4, scale),
-                w - sc(6, scale),
-                (h as f32 * 0.34) as i32,
-                (rad - 4.0).max(8.0),
-                Rgb::new(240, 248, 255),
-                Rgb::new(120, 178, 240),
-                48,
-                false,
-            );
+            // Smooth top glass dome sheen fading to 0 so no hard edge cuts across digits or bubbles
+            let dome_h = (h as f32 * 0.44).round() as i32;
+            let cx = w as f32 * 0.5;
+            let cy = h as f32 * 0.5;
+            for gy in 2..dome_h.min(h) {
+                let fy = 1.0 - (gy - 2) as f32 / (dome_h - 2).max(1) as f32;
+                let a = fy * fy * 0.22;
+                if a <= 0.004 {
+                    continue;
+                }
+                let py = gy as f32 + 0.5;
+                let col = Rgb::new(150, 198, 245).mix(Rgb::new(240, 248, 255), fy);
+                for gx in 2..(w - 2) {
+                    let sd = sd_rounded_box(gx as f32 + 0.5, py, cx, cy, cx - 2.0, cy - 2.0, (rad - 2.0).max(4.0));
+                    let cov = (0.7 - sd).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        cv.blend_px(gx, gy, col, cov * a);
+                    }
+                }
+            }
             cv.draw_starburst(w as f32 - sc(24, scale) as f32, sc(22, scale) as f32, sc(11, scale) as f32, pal.accent3, 235);
             cv.draw_starburst(w as f32 - sc(42, scale) as f32, sc(32, scale) as f32, sc(5, scale) as f32, pal.accent2, 215);
             cv.stroke_rounded_rect(0, 0, w, h, rad, bw.max(2.0), Rgb::new(226, 240, 255), pal.accent, 245);
@@ -3759,8 +3777,8 @@ impl WidgetShared {
             } else if pal.ghibli {
                 // Storybook Sun-Arch Pocket Watch: delicate golden 180° sky-arc over centered serif time + glowing sun bead
                 let arc_cx = w as f32 * 0.5;
-                let arc_cy = sc(84, scale) as f32;
-                let arc_r = sc(68, scale) as f32;
+                let arc_cy = sc(86, scale) as f32;
+                let arc_r = sc(84, scale) as f32;
                 let sec_frac = sec as f32 / 59.0;
                 cv.draw_aa_arc(arc_cx, arc_cy, arc_r, 2.2 * scale, 180.0, 180.0, sec_frac, pal.border, 115, pal.accent2, pal.accent);
                 let theta = std::f32::consts::PI * (1.0 - sec_frac);
@@ -3769,7 +3787,7 @@ impl WidgetShared {
                 cv.draw_aa_circle_fill(bx, by, 5.5 * scale, pal.accent, 65);
                 cv.draw_aa_circle_fill(bx, by, 2.8 * scale, Rgb::new(255, 246, 200), 255);
 
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { day_name }, mk_rect(pad, sc(24, scale), w - pad, sc(38, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "— DRAG —" } else { day_name }, mk_rect(pad, sc(18, scale), w - pad, sc(36, scale)), pal.accent, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(2, scale), false);
                 cv.draw_alpha_text(sdc, f.time_lg, &time_s, mk_rect(pad, sc(36, scale), w - pad, sc(82, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), false);
                 let ly = sc(84, scale);
                 cv.fill_rect(sc(34, scale), ly, w / 2 - sc(10, scale), ly + 1, pal.border, 175);
@@ -3832,25 +3850,26 @@ impl WidgetShared {
                 cv.draw_pixel_cell_bar(pad, h - sc(17, scale), w - pad, h - sc(9, scale), sec as f32 / 59.0, pal.accent, Rgb::new(188, 255, 136), pal.track, 16);
             } else if pal.y2k {
                 // 2000s MP3 Player Capsule: recessed glowing icy-blue pill LCD left + metallic chrome bubble seconds right
-                let lcd_l = sc(16, scale);
-                let lcd_t = sc(20, scale);
-                let lcd_r = w - sc(86, scale);
-                let lcd_b = h - sc(20, scale);
+                let lcd_l = sc(14, scale);
+                let lcd_t = sc(12, scale);
+                let lcd_r = w - sc(84, scale);
+                let lcd_b = h - sc(12, scale);
                 let lcd_rad = sc(16, scale) as f32;
                 cv.fill_rounded_rect_grad(lcd_l, lcd_t, lcd_r, lcd_b, lcd_rad, Rgb::new(10, 26, 46), Rgb::new(18, 46, 74), 235, false);
                 cv.stroke_rounded_rect(lcd_l, lcd_t, lcd_r, lcd_b, lcd_rad, 1.3, pal.accent, pal.accent3, 210);
-                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(lcd_l + sc(8, scale), lcd_t + sc(4, scale), lcd_r - sc(8, scale), lcd_t + sc(54, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
-                cv.draw_alpha_text(sdc, f.badge, &format!("{} · {date_s}", short_day(day_name, khmer)), mk_rect(lcd_l + sc(8, scale), lcd_b - sc(24, scale), lcd_r - sc(8, scale), lcd_b - sc(6, scale)), pal.accent2, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
+                cv.draw_alpha_text(sdc, f.num_xl, &time_s, mk_rect(lcd_l + sc(8, scale), lcd_t + sc(6, scale), lcd_r - sc(8, scale), lcd_t + sc(62, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, sc(1, scale), true);
+                cv.draw_alpha_text(sdc, f.small, &format!("{} · {date_s}", short_day(day_name, khmer)), mk_rect(lcd_l + sc(8, scale), lcd_b - sc(32, scale), lcd_r - sc(8, scale), lcd_b - sc(6, scale)), pal.accent2, 245, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
 
                 // Glossy chrome circular bubble badge on right
                 let bx = w - sc(45, scale);
-                let by = h / 2 + sc(4, scale);
-                let br = sc(28, scale) as f32;
-                cv.draw_aa_circle_fill(bx as f32, by as f32, br, Rgb::new(26, 48, 76), 235);
-                cv.draw_aa_circle_fill(bx as f32, by as f32 - br * 0.35, br * 0.52, Rgb::new(220, 242, 255), 55);
+                let by = h / 2 + sc(2, scale);
+                let br = sc(29, scale) as f32;
+                cv.draw_aa_circle_fill(bx as f32, by as f32, br, Rgb::new(22, 42, 68), 238);
+                cv.draw_aa_circle_fill(bx as f32, by as f32 - br * 0.38, br * 0.44, Rgb::new(220, 242, 255), 30);
                 cv.draw_aa_ring(bx, by, (br * 2.0) as i32, 3.0 * scale, sec as f32 / 59.0, pal.track, 160, pal.accent2, false);
-                cv.draw_alpha_text(sdc, f.num_sm, &fmt_num(format!(":{:02}", sec), khmer), mk_rect(bx - sc(24, scale), by - sc(16, scale), bx + sc(24, scale), by + sc(6, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(bx - sc(22, scale), by + sc(5, scale), bx + sc(22, scale), by + sc(20, scale)), pal.accent3, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                let sec_font = if khmer { f.body } else { f.num_sm };
+                cv.draw_alpha_text(sdc, sec_font, &fmt_num(format!(":{:02}", sec), khmer), mk_rect(bx - sc(24, scale), by - sc(16, scale), bx + sc(24, scale), by + sc(7, scale)), pal.text, 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
+                cv.draw_alpha_text(sdc, f.badge, if self.cfg.clock_24h { "24H" } else { "12H" }, mk_rect(bx - sc(22, scale), by + sc(6, scale), bx + sc(22, scale), by + sc(22, scale)), pal.accent3, 240, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0, 0, false);
             } else if pal.pop {
                 // Warhol Split-Poster: Left hot-pink vertical panel with stacked HH / MM + right yellow/polka comic field
                 let off = sc(6, scale).max(5);
@@ -3865,9 +3884,9 @@ impl WidgetShared {
                 // Right comic panel: electric cyan day sticker + bold date + yellow circle seconds stamp
                 let rx = split_x + sc(12, scale);
                 let pill_r = pw - sc(12, scale);
-                cv.fill_rect(rx, sc(14, scale), pill_r, sc(36, scale), pal.accent2, 255);
-                cv.stroke_rounded_rect(rx, sc(14, scale), pill_r, sc(36, scale), 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
-                cv.draw_alpha_text(sdc, f.badge, if self.cfg.edit_mode { "DRAG!" } else { day_name }, mk_rect(rx + sc(4, scale), sc(14, scale), pill_r - sc(4, scale), sc(36, scale)), Rgb::new(14, 14, 18), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, sc(1, scale), false);
+                cv.fill_rect(rx, sc(12, scale), pill_r, sc(38, scale), pal.accent2, 255);
+                cv.stroke_rounded_rect(rx, sc(12, scale), pill_r, sc(38, scale), 0.0, 1.8, Rgb::new(14, 14, 18), Rgb::new(14, 14, 18), 255);
+                cv.draw_alpha_text(sdc, if khmer { f.small } else { f.badge }, if self.cfg.edit_mode { "DRAG!" } else { day_name }, mk_rect(rx + sc(4, scale), sc(12, scale), pill_r - sc(4, scale), sc(38, scale)), Rgb::new(14, 14, 18), 255, DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, sc(1, scale), false);
 
                 cv.draw_alpha_text(sdc, f.title, &date_s, mk_rect(rx, sc(44, scale), pill_r, sc(68, scale)), pal.text, 255, DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0, 0, false);
                 // Chunky yellow seconds sticker circle bottom-right + thick progress bar
@@ -3991,7 +4010,7 @@ impl WidgetShared {
                     sdc,
                     f.badge,
                     top_tag,
-                    mk_rect(pad, sc(10, scale), w - pad, sc(26, scale)),
+                    mk_rect(pad, sc(8, scale), w - pad, sc(25, scale)),
                     if self.cfg.edit_mode { pal.accent } else { pal.text_muted },
                     255,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -4000,9 +4019,9 @@ impl WidgetShared {
                 );
                 cv.fill_rounded_rect(
                     sc(8, scale),
-                    sc(34, scale),
+                    sc(36, scale),
                     sc(11, scale),
-                    sc(64, scale),
+                    sc(66, scale),
                     2.0,
                     pal.accent,
                     255,
@@ -4011,7 +4030,7 @@ impl WidgetShared {
                     sdc,
                     f.time_lg,
                     &time_s,
-                    mk_rect(pad, sc(22, scale), w - pad, sc(70, scale)),
+                    mk_rect(pad, sc(26, scale), w - pad, sc(72, scale)),
                     pal.text,
                     255,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
@@ -4022,7 +4041,7 @@ impl WidgetShared {
                     sdc,
                     f.small,
                     &date_s,
-                    mk_rect(pad, sc(68, scale), w - pad, sc(86, scale)),
+                    mk_rect(pad, sc(70, scale), w - pad, sc(89, scale)),
                     pal.text_sec,
                     235,
                     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0,
